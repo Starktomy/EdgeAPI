@@ -238,11 +238,21 @@ func (this *NodeService) ListEnabledNodesMatch(ctx context.Context, req *pb.List
 	}
 	var result = []*pb.Node{}
 	var cacheMap = utils.NewCacheMap()
+	// Memoize per-id lookups so a page of nodes sharing a cluster, group or
+	// region does not repeat identical queries within this read transaction.
+	var clusterNameCache = map[int64]string{}
+	var groupCache = map[int64]*pb.NodeGroup{}
+	var regionCache = map[int64]*pb.NodeRegion{}
 	for _, node := range nodes {
 		// 主集群信息
-		clusterName, err := models.SharedNodeClusterDAO.FindNodeClusterName(tx, int64(node.ClusterId))
-		if err != nil {
-			return nil, err
+		var clusterId = int64(node.ClusterId)
+		clusterName, ok := clusterNameCache[clusterId]
+		if !ok {
+			clusterName, err = models.SharedNodeClusterDAO.FindNodeClusterName(tx, clusterId)
+			if err != nil {
+				return nil, err
+			}
+			clusterNameCache[clusterId] = clusterName
 		}
 
 		// 从集群
@@ -279,15 +289,22 @@ func (this *NodeService) ListEnabledNodesMatch(ctx context.Context, req *pb.List
 		// 分组信息
 		var pbGroup *pb.NodeGroup = nil
 		if node.GroupId > 0 {
-			group, err := models.SharedNodeGroupDAO.FindEnabledNodeGroup(tx, int64(node.GroupId))
-			if err != nil {
-				return nil, err
-			}
-			if group != nil {
-				pbGroup = &pb.NodeGroup{
-					Id:   int64(group.Id),
-					Name: group.Name,
+			var groupId = int64(node.GroupId)
+			cachedGroup, ok := groupCache[groupId]
+			if ok {
+				pbGroup = cachedGroup
+			} else {
+				group, err := models.SharedNodeGroupDAO.FindEnabledNodeGroup(tx, groupId)
+				if err != nil {
+					return nil, err
 				}
+				if group != nil {
+					pbGroup = &pb.NodeGroup{
+						Id:   int64(group.Id),
+						Name: group.Name,
+					}
+				}
+				groupCache[groupId] = pbGroup
 			}
 		}
 
@@ -347,16 +364,23 @@ func (this *NodeService) ListEnabledNodesMatch(ctx context.Context, req *pb.List
 		// 区域
 		var pbRegion *pb.NodeRegion = nil
 		if node.RegionId > 0 {
-			region, err := models.SharedNodeRegionDAO.FindEnabledNodeRegion(tx, int64(node.RegionId))
-			if err != nil {
-				return nil, err
-			}
-			if region != nil {
-				pbRegion = &pb.NodeRegion{
-					Id:   int64(region.Id),
-					IsOn: region.IsOn,
-					Name: region.Name,
+			var regionId = int64(node.RegionId)
+			cachedRegion, ok := regionCache[regionId]
+			if ok {
+				pbRegion = cachedRegion
+			} else {
+				region, err := models.SharedNodeRegionDAO.FindEnabledNodeRegion(tx, regionId)
+				if err != nil {
+					return nil, err
 				}
+				if region != nil {
+					pbRegion = &pb.NodeRegion{
+						Id:   int64(region.Id),
+						IsOn: region.IsOn,
+						Name: region.Name,
+					}
+				}
+				regionCache[regionId] = pbRegion
 			}
 		}
 
