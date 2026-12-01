@@ -2,19 +2,17 @@ package models
 
 import (
 	"errors"
-	"math/rand"
 	"time"
 
 	teaconst "github.com/TeaOSLab/EdgeAPI/internal/const"
 	"github.com/TeaOSLab/EdgeAPI/internal/goman"
 	"github.com/TeaOSLab/EdgeAPI/internal/remotelogs"
+	"github.com/TeaOSLab/EdgeAPI/internal/utils/cryptoutils"
 	"github.com/TeaOSLab/EdgeCommon/pkg/iputils"
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/iwind/TeaGo/Tea"
 	"github.com/iwind/TeaGo/dbs"
 	"github.com/iwind/TeaGo/rands"
-	"github.com/iwind/TeaGo/types"
-	stringutil "github.com/iwind/TeaGo/utils/string"
 )
 
 func init() {
@@ -67,7 +65,15 @@ func (this *LoginTicketDAO) CreateLoginTicket(tx *dbs.Tx, adminId int64, userId 
 		return
 	}
 
-	ticketValue = stringutil.Md5(types.String(adminId) + "@" + types.String(userId) + types.String(time.Now().UnixNano()) + "@" + types.String(rand.Int63()) + "@" + ip)
+	// The ticket value is a passwordless login credential (see the admin login
+	// ticket action), so it must be unguessable. Derive it from a cryptographic
+	// source rather than math/rand plus a timestamp, matching how other machine
+	// credentials are generated. The admin, user and IP are stored in their own
+	// columns and need not be encoded into the value.
+	ticketValue, err = cryptoutils.RandomHex(32)
+	if err != nil {
+		return "", err
+	}
 
 	var op = NewLoginTicketOperator()
 	op.AdminId = adminId
