@@ -178,31 +178,65 @@ func (this *MetricStatService) ListMetricStats(ctx context.Context, req *pb.List
 	if err != nil {
 		return nil, err
 	}
+	// Rows of one item mostly share a node, server and time: memoize the name lookups and
+	// the per-(node, server, time) sum so a page does not repeat identical queries.
+	type sumKey struct {
+		nodeId, serverId, itemId int64
+		time                     string
+		version                  int32
+	}
+	type sumValue struct {
+		count int64
+		total float32
+	}
+	var clusterNames = map[int64]string{}
+	var nodeNames = map[int64]string{}
+	var serverNames = map[int64]string{}
+	var sums = map[sumKey]sumValue{}
+
 	var pbStats []*pb.MetricStat
 	for _, stat := range stats {
 		// cluster
-		clusterName, err := models.SharedNodeClusterDAO.FindNodeClusterName(tx, int64(stat.ClusterId))
-		if err != nil {
-			return nil, err
+		clusterName, ok := clusterNames[int64(stat.ClusterId)]
+		if !ok {
+			clusterName, err = models.SharedNodeClusterDAO.FindNodeClusterName(tx, int64(stat.ClusterId))
+			if err != nil {
+				return nil, err
+			}
+			clusterNames[int64(stat.ClusterId)] = clusterName
 		}
 
 		// node
-		nodeName, err := models.SharedNodeDAO.FindNodeName(tx, int64(stat.NodeId))
-		if err != nil {
-			return nil, err
+		nodeName, ok := nodeNames[int64(stat.NodeId)]
+		if !ok {
+			nodeName, err = models.SharedNodeDAO.FindNodeName(tx, int64(stat.NodeId))
+			if err != nil {
+				return nil, err
+			}
+			nodeNames[int64(stat.NodeId)] = nodeName
 		}
 
 		// server
-		serverName, err := models.SharedServerDAO.FindEnabledServerName(tx, int64(stat.ServerId))
-		if err != nil {
-			return nil, err
+		serverName, ok := serverNames[int64(stat.ServerId)]
+		if !ok {
+			serverName, err = models.SharedServerDAO.FindEnabledServerName(tx, int64(stat.ServerId))
+			if err != nil {
+				return nil, err
+			}
+			serverNames[int64(stat.ServerId)] = serverName
 		}
 
 		// 查找sum值
-		count, total, err := models.SharedMetricSumStatDAO.FindNodeServerSum(tx, int64(stat.NodeId), int64(stat.ServerId), stat.Time, int64(stat.ItemId), types.Int32(stat.Version))
-		if err != nil {
-			return nil, err
+		var key = sumKey{nodeId: int64(stat.NodeId), serverId: int64(stat.ServerId), itemId: int64(stat.ItemId), time: stat.Time, version: types.Int32(stat.Version)}
+		sum, ok := sums[key]
+		if !ok {
+			sum.count, sum.total, err = models.SharedMetricSumStatDAO.FindNodeServerSum(tx, key.nodeId, key.serverId, key.time, key.itemId, key.version)
+			if err != nil {
+				return nil, err
+			}
+			sums[key] = sum
 		}
+		count, total := sum.count, sum.total
 
 		pbStats = append(pbStats, &pb.MetricStat{
 			Id:          int64(stat.Id),

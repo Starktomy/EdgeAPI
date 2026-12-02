@@ -1556,10 +1556,22 @@ func (this *ServerService) ListEnabledServersMatch(ctx context.Context, req *pb.
 		return nil, err
 	}
 	var result = []*pb.Server{}
+
+	// Memoize per-id lookups so a page of servers sharing a cluster, group or
+	// owner does not repeat identical queries within this request.
+	var clusterNameCache = map[int64]string{}
+	var groupCache = map[int64]*pb.ServerGroup{}
+	var userCache = map[int64]*pb.User{}
+
 	for _, server := range servers {
-		clusterName, err := models.SharedNodeClusterDAO.FindNodeClusterName(tx, int64(server.ClusterId))
-		if err != nil {
-			return nil, err
+		var clusterId = int64(server.ClusterId)
+		clusterName, ok := clusterNameCache[clusterId]
+		if !ok {
+			clusterName, err = models.SharedNodeClusterDAO.FindNodeClusterName(tx, clusterId)
+			if err != nil {
+				return nil, err
+			}
+			clusterNameCache[clusterId] = clusterName
 		}
 
 		// 分组信息
@@ -1571,33 +1583,47 @@ func (this *ServerService) ListEnabledServersMatch(ctx context.Context, req *pb.
 				return nil, err
 			}
 			for _, groupId := range groupIds {
-				group, err := models.SharedServerGroupDAO.FindEnabledServerGroup(tx, groupId)
-				if err != nil {
-					return nil, err
+				pbGroup, ok := groupCache[groupId]
+				if !ok {
+					group, err := models.SharedServerGroupDAO.FindEnabledServerGroup(tx, groupId)
+					if err != nil {
+						return nil, err
+					}
+					if group != nil {
+						pbGroup = &pb.ServerGroup{
+							Id:     int64(group.Id),
+							Name:   group.Name,
+							UserId: int64(group.UserId),
+						}
+					}
+					groupCache[groupId] = pbGroup
 				}
-				if group == nil {
+				if pbGroup == nil {
 					continue
 				}
-				pbGroups = append(pbGroups, &pb.ServerGroup{
-					Id:     int64(group.Id),
-					Name:   group.Name,
-					UserId: int64(group.UserId),
-				})
+				pbGroups = append(pbGroups, pbGroup)
 			}
 		}
 
 		// 用户
 		var pbUser *pb.User = nil
 		if !fromUser {
-			user, err := models.SharedUserDAO.FindEnabledBasicUser(tx, int64(server.UserId))
-			if err != nil {
-				return nil, err
-			}
-			if user != nil {
-				pbUser = &pb.User{
-					Id:       int64(user.Id),
-					Fullname: user.Fullname,
+			var userId = int64(server.UserId)
+			cachedUser, ok := userCache[userId]
+			if ok {
+				pbUser = cachedUser
+			} else {
+				user, err := models.SharedUserDAO.FindEnabledBasicUser(tx, userId)
+				if err != nil {
+					return nil, err
 				}
+				if user != nil {
+					pbUser = &pb.User{
+						Id:       int64(user.Id),
+						Fullname: user.Fullname,
+					}
+				}
+				userCache[userId] = pbUser
 			}
 		}
 
