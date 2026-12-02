@@ -2,7 +2,8 @@
 """Generate internal/cpbridge/perm_table.go from EdgeAdmin's module guards.
 
 Each EdgeAdmin action directory is guarded by NewUserMustAuth(AdminModuleCodeX) in the
-nearest init.go; every RPC method an action calls is granted to that module. The console
+nearest init.go; every RPC method an action calls, directly or through an EdgeCommon
+rpc/dao helper, is granted to that module. The console
 bridge enforces the same grants, so an admin sees exactly the RPC surface EdgeAdmin gave
 them. Methods EdgeAdmin never calls are absent and stay super-admin only.
 
@@ -15,6 +16,8 @@ import sys
 
 MOD_RE = re.compile(r'NewUserMustAuth\(configloaders\.AdminModuleCode(\w+)\)')
 CALL_RE = re.compile(r'(\w+)RPC\(\)\s*\.\s*(\w+)\(')
+DAO_CALL_RE = re.compile(r'dao\.Shared(\w+)DAO\s*\.\s*(\w+)\(')
+DAO_FUNC_RE = re.compile(r'^func \(this \*(\w+)DAO\) (\w+)\(', re.M)
 READ_PREFIXES = ('Find', 'List', 'Count', 'Check', 'Exist', 'Compose', 'Download', 'Read')
 # Writes any signed-in admin may make in EdgeAdmin: uploads and read marks on their own messages.
 COMMON_WRITES = {
@@ -40,8 +43,25 @@ def module_for(root, d, cache={}):
     return mods
 
 
+def dao_methods(common_dir):
+    """Maps EdgeCommon rpc/dao helpers to the RPC methods each one calls."""
+    out = collections.defaultdict(set)
+    dao_dir = os.path.join(common_dir, 'pkg/rpc/dao')
+    for f in sorted(os.listdir(dao_dir)):
+        if not f.endswith('.go') or f.endswith('_test.go'):
+            continue
+        src = open(os.path.join(dao_dir, f), encoding='utf-8').read()
+        funcs = list(DAO_FUNC_RE.finditer(src))
+        for i, m in enumerate(funcs):
+            body = src[m.end():funcs[i + 1].start() if i + 1 < len(funcs) else len(src)]
+            for svc, method in CALL_RE.findall(body):
+                out[(m.group(1), m.group(2))].add(f'{svc}Service/{method}')
+    return out
+
+
 def main():
     root = os.path.join(sys.argv[1], 'internal/web/actions/default')
+    daos = dao_methods(os.path.join(sys.argv[1], '../EdgeCommon'))
     grants = collections.defaultdict(set)
     for dp, _, files in os.walk(root):
         mods = module_for(root, dp)
@@ -53,6 +73,9 @@ def main():
             src = open(os.path.join(dp, f), encoding='utf-8').read()
             for svc, method in CALL_RE.findall(src):
                 grants[f'{svc}Service/{method}'] |= mods
+            for dao, func in DAO_CALL_RE.findall(src):
+                for key in daos.get((dao, func), ()):
+                    grants[key] |= mods
     out = {}
     for key, mods in grants.items():
         method = key.split('/', 1)[1]
