@@ -38,6 +38,9 @@ type User struct {
 type SessionUser struct {
 	User
 	CSRF string
+	// AdminID is set for an EdgeAPI administrator's console session. Such a principal has
+	// no bgp_users row; User.ID is -AdminID so change-set actors stay distinguishable.
+	AdminID int64
 }
 
 // Job is a persisted job row.
@@ -80,6 +83,9 @@ var schema = []string{
 		active TINYINT NOT NULL DEFAULT 1)`,
 	`CREATE TABLE IF NOT EXISTS bgp_sessions (
 		token_hash CHAR(64) PRIMARY KEY, user_id BIGINT NOT NULL, csrf VARCHAR(64) NOT NULL, created BIGINT NOT NULL, expires BIGINT NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS cp_admin_sessions (
+		token_hash CHAR(64) PRIMARY KEY, admin_id BIGINT NOT NULL, username VARCHAR(64) NOT NULL, csrf VARCHAR(64) NOT NULL,
+		created BIGINT NOT NULL, expires BIGINT NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS bgp_change_sets (
 		id CHAR(32) PRIMARY KEY, action VARCHAR(32) NOT NULL, target VARCHAR(64) NOT NULL DEFAULT '', payload LONGBLOB NOT NULL,
 		actor BIGINT NOT NULL, base_revision CHAR(64) NOT NULL, status VARCHAR(16) NOT NULL, plan LONGTEXT, created BIGINT NOT NULL, updated BIGINT NOT NULL)`,
@@ -197,7 +203,7 @@ func (s *Store) Session(rawToken string) (*SessionUser, error) {
 		FROM bgp_sessions s JOIN bgp_users u ON u.id=s.user_id WHERE s.token_hash=?`, sha256hex(rawToken)).
 		Scan(&su.ID, &su.Username, &su.Role, &must, &su.TOTPSecret, &active, &su.CSRF, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, errNoRows
+		return s.adminSession(rawToken)
 	}
 	if err != nil {
 		return nil, err
@@ -217,8 +223,45 @@ func (s *Store) SetPassword(userID int64, hash string) error {
 
 // DeleteSession removes a session by its raw token.
 func (s *Store) DeleteSession(rawToken string) error {
-	_, err := s.db.Exec(`DELETE FROM bgp_sessions WHERE token_hash=?`, sha256hex(rawToken))
+	if _, err := s.db.Exec(`DELETE FROM bgp_sessions WHERE token_hash=?`, sha256hex(rawToken)); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(`DELETE FROM cp_admin_sessions WHERE token_hash=?`, sha256hex(rawToken))
 	return err
+}
+
+// CreateAdminSession issues a console session for an EdgeAPI administrator.
+func (s *Store) CreateAdminSession(adminID int64, username string, ttl time.Duration) (string, string, error) {
+	tok, csrf := token(32), token(24)
+	n := now()
+	if _, err := s.db.Exec(`DELETE FROM cp_admin_sessions WHERE expires<?`, n); err != nil {
+		return "", "", err
+	}
+	if _, err := s.db.Exec(`INSERT INTO cp_admin_sessions(token_hash,admin_id,username,csrf,created,expires) VALUES(?,?,?,?,?,?)`,
+		sha256hex(tok), adminID, username, csrf, n, n+int64(ttl.Seconds())); err != nil {
+		return "", "", err
+	}
+	return tok, csrf, nil
+}
+
+// adminSession resolves an administrator session. The caller re-checks the admin against
+// EdgeAPI, which owns whether the account still exists and what it may do.
+func (s *Store) adminSession(rawToken string) (*SessionUser, error) {
+	su := &SessionUser{}
+	var expires int64
+	err := s.db.QueryRow(`SELECT admin_id,username,csrf,expires FROM cp_admin_sessions WHERE token_hash=?`, sha256hex(rawToken)).
+		Scan(&su.AdminID, &su.Username, &su.CSRF, &expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errNoRows
+	}
+	if err != nil {
+		return nil, err
+	}
+	if su.AdminID <= 0 || expires < now() {
+		return nil, errNoRows
+	}
+	su.ID, su.Active = -su.AdminID, true
+	return su, nil
 }
 
 // --- inventory --------------------------------------------------------------

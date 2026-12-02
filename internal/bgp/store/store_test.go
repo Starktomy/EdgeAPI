@@ -24,7 +24,7 @@ func testStore(t *testing.T) *Store {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	for _, table := range []string{"bgp_inventory", "bgp_users", "bgp_sessions", "bgp_change_sets", "bgp_jobs", "bgp_observations", "bgp_audit"} {
+	for _, table := range []string{"bgp_inventory", "bgp_users", "bgp_sessions", "bgp_change_sets", "bgp_jobs", "bgp_observations", "bgp_audit", "cp_admin_sessions"} {
 		if _, err := raw.Exec("DROP TABLE IF EXISTS " + table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
 		}
@@ -126,5 +126,33 @@ func TestStore_ObservationsChangeSetsJobs(t *testing.T) {
 	}
 	if len(jobs) != 0 {
 		t.Fatalf("expected no jobs yet, got %d", len(jobs))
+	}
+}
+
+func TestStore_AdminSessions(t *testing.T) {
+	st := testStore(t)
+	tok, csrf, err := st.CreateAdminSession(42, "ops", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	su, err := st.Session(tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if su.AdminID != 42 || su.ID != -42 || su.Username != "ops" || su.CSRF != csrf || !su.Active {
+		t.Fatalf("unexpected admin session: %+v", su)
+	}
+	if err := st.DeleteSession(tok); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Session(tok); err == nil {
+		t.Fatal("deleted admin session still resolves")
+	}
+	expired, _, err := st.CreateAdminSession(43, "old", -time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Session(expired); err == nil {
+		t.Fatal("expired admin session resolves")
 	}
 }

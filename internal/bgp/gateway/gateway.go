@@ -16,6 +16,7 @@ import (
 	"github.com/TeaOSLab/EdgeAPI/internal/bgp"
 	"github.com/TeaOSLab/EdgeAPI/internal/bgp/aiops"
 	"github.com/TeaOSLab/EdgeAPI/internal/bgp/store"
+	"github.com/TeaOSLab/EdgeAPI/internal/cpbridge"
 )
 
 const sessionCookie = "edge_session"
@@ -26,7 +27,11 @@ type Gateway struct {
 	Store      *store.Store
 	Roles      map[string][]string // node -> roles (router/edge/both); a dev stand-in
 	ConsoleDir string
-	ai         *aiops.Registry
+	// CDN, when set, makes EdgeAPI administrators the console's identity and serves the
+	// CDN services through /api/v1/rpc; see cdn.go.
+	CDN     *cpbridge.Bridge
+	ai      *aiops.Registry
+	limiter loginLimiter
 }
 
 // storeSource adapts the store to the aiops read-only Source.
@@ -90,6 +95,7 @@ func (g *Gateway) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/agent/observations", g.agentObservation)
 	mux.HandleFunc("GET /api/v1/ai/tools", g.aiTools)
 	mux.HandleFunc("GET /api/v1/ai/diagnose", g.aiDiagnose)
+	mux.HandleFunc("POST /api/v1/rpc/{service}/{method}", g.rpc)
 	mux.HandleFunc("/", g.serveConsole)
 	if g.ai == nil {
 		g.ai = aiops.NewRegistry(storeSource{g.Store})
@@ -147,6 +153,14 @@ func (g *Gateway) current(r *http.Request) *store.SessionUser {
 	if err != nil {
 		return nil
 	}
+	if g.CDN != nil && su.AdminID <= 0 {
+		return nil // EdgeAPI administrators are the only identity once the bridge is on
+	}
+	if su.AdminID > 0 {
+		if _, ok := g.resolveAdmin(r, su); !ok {
+			return nil
+		}
+	}
 	return su
 }
 
@@ -175,15 +189,26 @@ func (g *Gateway) login(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if json.NewDecoder(r.Body).Decode(&body) != nil {
+	if g.CDN != nil {
+		g.cdnLogin(w, r)
+		return
+	}
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body) != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	ipKey, userKey := "ip:"+clientIP(r), "user:"+strings.ToLower(body.Username)
+	if g.limiter.blocked(ipKey, userKey) {
+		writeErr(w, http.StatusTooManyRequests, "登录失败次数过多，请 15 分钟后再试")
 		return
 	}
 	u, err := g.Store.Authenticate(body.Username, body.Password)
 	if err != nil {
+		g.limiter.fail(ipKey, userKey)
 		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
 		return
 	}
+	g.limiter.reset(userKey)
 	tok, csrf, err := g.Store.CreateSession(u.ID, sessionTTL)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "会话创建失败")
@@ -201,7 +226,13 @@ func (g *Gateway) session(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "请先登录")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"username": su.Username, "role": su.Role, "csrf": su.CSRF, "must_change_password": su.MustChangePassword})
+	out := map[string]any{"username": su.Username, "role": su.Role, "csrf": su.CSRF, "must_change_password": su.MustChangePassword}
+	if su.AdminID > 0 {
+		if admin, ok := g.resolveAdmin(r, su); ok {
+			out["admin"] = adminInfo(admin)
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (g *Gateway) logout(w http.ResponseWriter, r *http.Request) {
@@ -228,6 +259,15 @@ func (g *Gateway) passwordChange(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(body.NewPassword) < 14 {
 		writeErr(w, http.StatusBadRequest, "新密码至少 14 位")
+		return
+	}
+	if su.AdminID > 0 {
+		admin, ok := g.resolveAdmin(r, su)
+		if !ok {
+			writeErr(w, http.StatusUnauthorized, "请先登录")
+			return
+		}
+		g.cdnPasswordChange(w, r, admin, body.CurrentPassword, body.NewPassword)
 		return
 	}
 	if _, err := g.Store.Authenticate(su.Username, body.CurrentPassword); err != nil {

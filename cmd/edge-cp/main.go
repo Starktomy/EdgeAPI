@@ -7,6 +7,9 @@
 //	EDGE_BGP_DSN      MySQL DSN, e.g. root:pw@tcp(127.0.0.1:3310)/edge_bgp  (required)
 //	EDGE_CP_LISTEN    listen address (default 127.0.0.1:8090)
 //	EDGE_CONSOLE_DIR  directory of the built console (optional; enables static serving)
+//	EDGE_API_CONFIG   EdgeAdmin-style api_admin.yaml of an admin node (optional). When set,
+//	                  EdgeAPI administrators sign in to the console and the CDN services
+//	                  are served under /api/v1/rpc; the local BGP accounts are not used.
 package main
 
 import (
@@ -19,6 +22,7 @@ import (
 	"github.com/TeaOSLab/EdgeAPI/internal/bgp"
 	"github.com/TeaOSLab/EdgeAPI/internal/bgp/gateway"
 	"github.com/TeaOSLab/EdgeAPI/internal/bgp/store"
+	"github.com/TeaOSLab/EdgeAPI/internal/cpbridge"
 )
 
 func env(key, fallback string) string {
@@ -51,7 +55,17 @@ func main() {
 	if err := st.Migrate(); err != nil {
 		log.Fatalf("migrate: %v", err)
 	}
-	if pw, err := st.EnsureAdmin("admin"); err != nil {
+	var cdn *cpbridge.Bridge
+	if path := os.Getenv("EDGE_API_CONFIG"); path != "" {
+		cfg, err := cpbridge.LoadConfig(path)
+		if err != nil {
+			log.Fatalf("api config: %v", err)
+		}
+		if cdn, err = cpbridge.Dial(cfg); err != nil {
+			log.Fatalf("api connect: %v", err)
+		}
+		defer cdn.Close()
+	} else if pw, err := st.EnsureAdmin("admin"); err != nil {
 		log.Fatalf("ensure admin: %v", err)
 	} else if pw != "" {
 		log.Printf("initial admin account created: username=admin password=%s (change it after first login)", pw)
@@ -61,7 +75,7 @@ func main() {
 	}
 	seedObservations(st)
 
-	g := &gateway.Gateway{Store: st, Roles: devRoles, ConsoleDir: os.Getenv("EDGE_CONSOLE_DIR")}
+	g := &gateway.Gateway{Store: st, Roles: devRoles, ConsoleDir: os.Getenv("EDGE_CONSOLE_DIR"), CDN: cdn}
 	listen := env("EDGE_CP_LISTEN", "127.0.0.1:8090")
 	srv := &http.Server{Addr: listen, Handler: g.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	log.Printf("edge-cp listening on http://%s (console dir: %q)", listen, g.ConsoleDir)
