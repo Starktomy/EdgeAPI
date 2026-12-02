@@ -211,6 +211,9 @@ func (g *Gateway) rpc(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	out, err := g.CDN.Call(ctx, admin, service, method, body)
+	if !errors.Is(err, cpbridge.ErrNotFound) {
+		g.CDN.Audit(admin, service, method, body, clientIP(r), err)
+	}
 	if err != nil {
 		writeRPCError(w, err)
 		return

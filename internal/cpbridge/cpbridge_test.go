@@ -157,3 +157,12 @@ func TestSecurityConsoleSysSettingCodes(t *testing.T) {
 		t.Fatal("branding must be readable by every admin")
 	}
 }
+
+func TestAuditHelpers(t *testing.T) {
+	if !IsReadOnly("FindEnabledServer") || IsReadOnly("UpdateServerBasic") || IsReadOnly("DeleteServer") {
+		t.Fatal("read-only classification is wrong")
+	}
+	if got := auditTargets([]byte(`{"serverId": 3, "name": "x", "nodeClusterId": 0, "httpWebId": 9}`)); got != "httpWebId=9 serverId=3" {
+		t.Fatalf("auditTargets = %q", got)
+	}
+}
