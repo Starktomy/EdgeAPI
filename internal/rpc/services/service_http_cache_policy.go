@@ -183,6 +183,9 @@ func (this *HTTPCachePolicyService) FindEnabledHTTPCachePolicyConfig(ctx context
 		return nil, err
 	}
 	cachePolicyJSON, err := json.Marshal(cachePolicy)
+	if err != nil {
+		return nil, err
+	}
 	return &pb.FindEnabledHTTPCachePolicyConfigResponse{HttpCachePolicyJSON: cachePolicyJSON}, nil
 }
 

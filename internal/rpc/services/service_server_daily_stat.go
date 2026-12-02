@@ -299,6 +299,9 @@ func (this *ServerDailyStatService) FindServerDailyStatsBetweenDays(ctx context.
 	}
 
 	dailyStats, err := models.SharedServerDailyStatDAO.FindStatsBetweenDays(tx, req.UserId, req.ServerId, req.NodeRegionId, req.DayFrom, req.DayTo)
+	if err != nil {
+		return nil, err
+	}
 	var pbStats = []*pb.FindServerDailyStatsBetweenDaysResponse_Stat{}
 	for _, stat := range dailyStats {
 		// 防止数据出错

@@ -168,6 +168,9 @@ func (this *DNSDomainService) FindDNSDomain(ctx context.Context, req *pb.FindDNS
 	}
 
 	pbDomain, err := this.convertDomainToPB(tx, domain)
+	if err != nil {
+		return nil, err
+	}
 	return &pb.FindDNSDomainResponse{DnsDomain: pbDomain}, nil
 }
 
