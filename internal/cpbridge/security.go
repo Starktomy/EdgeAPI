@@ -3,52 +3,67 @@ package cpbridge
 import (
 	"context"
 	"encoding/json"
-	"sync"
 	"time"
 
+	"github.com/TeaOSLab/EdgeAPI/internal/db/models"
 	"github.com/TeaOSLab/EdgeCommon/pkg/rpc/pb"
 	"github.com/TeaOSLab/EdgeCommon/pkg/systemconfigs"
 )
 
-var (
-	secMu      sync.Mutex
-	secConfig  *systemconfigs.SecurityConfig
-	secFetched time.Time
-)
-
 // SecurityConfig returns the admin security settings (allowed IPs and domains, bot rules)
-// that EdgeAdmin enforced, cached for a minute. It returns nil when none are stored or the
-// API cannot be reached, so a read failure never locks admins out.
+// that EdgeAdmin enforced, cached for a minute on this Bridge instance. When reading fails,
+// the previous valid snapshot is retained and not stamped as fresh, preventing transient
+// cancellations from locking in a nil fail-open cache for 60s.
 func (b *Bridge) SecurityConfig(ctx context.Context) *systemconfigs.SecurityConfig {
-	secMu.Lock()
-	defer secMu.Unlock()
-	if time.Since(secFetched) < time.Minute {
-		return secConfig
+	b.secMu.Lock()
+	if !b.secFetched.IsZero() && time.Since(b.secFetched) < time.Minute {
+		cfg := b.secConfig
+		b.secMu.Unlock()
+		return cfg
 	}
-	secFetched = time.Now()
-	sys, err := b.ctx(ctx, 0)
-	if err != nil {
-		return secConfig
+	prev := b.secConfig
+	b.secMu.Unlock()
+
+	var raw []byte
+	if b.local != nil {
+		val, err := models.SharedSysSettingDAO.ReadSetting(nil, systemconfigs.SettingCodeAdminSecurityConfig)
+		if err != nil {
+			return prev
+		}
+		raw = val
+	} else {
+		rpcCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		sys, err := b.ctx(rpcCtx, 0)
+		if err != nil {
+			return prev
+		}
+		resp, err := pb.NewSysSettingServiceClient(b.conn()).ReadSysSetting(sys, &pb.ReadSysSettingRequest{Code: systemconfigs.SettingCodeAdminSecurityConfig})
+		if err != nil {
+			return prev
+		}
+		raw = resp.ValueJSON
 	}
-	resp, err := pb.NewSysSettingServiceClient(b.conn()).ReadSysSetting(sys, &pb.ReadSysSettingRequest{Code: systemconfigs.SettingCodeAdminSecurityConfig})
-	if err != nil {
-		return secConfig
+
+	var parsed *systemconfigs.SecurityConfig
+	if len(raw) > 0 {
+		cfg := &systemconfigs.SecurityConfig{}
+		if json.Unmarshal(raw, cfg) != nil || cfg.Init() != nil {
+			return prev
+		}
+		parsed = cfg
 	}
-	if len(resp.ValueJSON) == 0 {
-		secConfig = nil
-		return nil
-	}
-	cfg := &systemconfigs.SecurityConfig{}
-	if json.Unmarshal(resp.ValueJSON, cfg) != nil || cfg.Init() != nil {
-		return secConfig
-	}
-	secConfig = cfg
-	return cfg
+
+	b.secMu.Lock()
+	b.secConfig = parsed
+	b.secFetched = time.Now()
+	b.secMu.Unlock()
+	return parsed
 }
 
 // ResetSecurityCache makes the next request re-read the settings (after an admin saves them).
-func ResetSecurityCache() {
-	secMu.Lock()
-	secFetched = time.Time{}
-	secMu.Unlock()
+func (b *Bridge) ResetSecurityCache() {
+	b.secMu.Lock()
+	b.secFetched = time.Time{}
+	b.secMu.Unlock()
 }

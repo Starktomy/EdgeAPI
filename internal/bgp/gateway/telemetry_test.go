@@ -48,6 +48,9 @@ func TestMarkStale(t *testing.T) {
 	if missing["stale"] != true {
 		t.Fatalf("missing received_at = %v", missing)
 	}
+	if _, hasAge := missing["age_seconds"]; hasAge {
+		t.Fatalf("missing received_at should not synthesize age_seconds: %v", missing)
+	}
 }
 
 func TestIsWireGuardKey(t *testing.T) {

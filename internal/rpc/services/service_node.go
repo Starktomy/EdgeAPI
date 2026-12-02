@@ -1351,6 +1351,9 @@ func (this *NodeService) UpdateNodeLogin(ctx context.Context, req *pb.UpdateNode
 	if err != nil {
 		return nil, err
 	}
+	if req.NodeLogin == nil {
+		return nil, errors.New("'nodeLogin' should not be nil")
+	}
 
 	var tx = this.NullTx()
 
@@ -1359,6 +1362,7 @@ func (this *NodeService) UpdateNodeLogin(ctx context.Context, req *pb.UpdateNode
 		if err != nil {
 			return nil, err
 		}
+		return this.Success()
 	}
 
 	err = models.SharedNodeLoginDAO.UpdateNodeLogin(tx, req.NodeLogin.Id, req.NodeLogin.Name, req.NodeLogin.Type, req.NodeLogin.Params)

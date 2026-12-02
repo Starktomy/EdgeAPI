@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 
+	"github.com/TeaOSLab/EdgeAPI/internal/bgp"
 	"github.com/TeaOSLab/EdgeAPI/internal/cpbridge"
 )
 
@@ -62,18 +64,18 @@ func (g *Gateway) getChangeSet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "变更不存在")
 		return
 	}
-	payload := json.RawMessage(cs.Payload)
-	if !json.Valid(payload) {
-		payload = json.RawMessage("null")
+	var payloadAny any
+	if len(cs.Payload) > 0 && json.Unmarshal(cs.Payload, &payloadAny) == nil {
+		payloadAny = bgp.Redact(payloadAny)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id": cs.ID, "action": cs.Action, "target": cs.Target, "payload": payload, "status": cs.Status,
-		"base_revision": cs.BaseRevision, "plan": cs.Plan, "actor_name": g.actorName(r, cs.Actor),
+		"id": cs.ID, "action": cs.Action, "target": cs.Target, "payload": payloadAny, "status": cs.Status,
+		"origin": cs.Origin, "base_revision": cs.BaseRevision, "plan": cs.Plan, "actor_name": g.actorName(r, cs.Actor),
 	})
 }
 
 func (g *Gateway) listAudit(w http.ResponseWriter, r *http.Request) {
-	if !g.requireSession(w, r) {
+	if g.requireOperator(w, r) == nil {
 		return
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
@@ -108,10 +110,13 @@ func (g *Gateway) listAgents(w http.ResponseWriter, r *http.Request) {
 	for _, a := range agents {
 		byNode[a.Node] = a
 	}
-	nodes := []map[string]any{}
+	nodes := make([]map[string]any, 0, len(inv.Active()))
 	for name := range inv.Active() {
 		nodes = append(nodes, map[string]any{"node": name, "agent": byNode[name]})
 	}
+	sort.Slice(nodes, func(i, j int) bool {
+		return nodes[i]["node"].(string) < nodes[j]["node"].(string)
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes})
 }
 

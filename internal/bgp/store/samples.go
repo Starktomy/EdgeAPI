@@ -1,6 +1,7 @@
 package store
 
 import (
+	"math"
 	"sync/atomic"
 	"time"
 )
@@ -81,4 +82,28 @@ func (s *Store) Series(node string, from time.Time, step time.Duration) ([]Serie
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+func numField(m map[string]any, key string) float64 {
+	v, _ := m[key].(float64)
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
+// SampleOf extracts a numeric Sample from a normalized observation map.
+func SampleOf(m map[string]any) Sample {
+	ok, _ := m["bird_ok"].(bool)
+	return Sample{
+		BirdOK:         ok,
+		CPU:            numField(m, "cpu_percent"),
+		Load1:          numField(m, "load1"),
+		MemAvailable:   int64(numField(m, "mem_available_bytes")),
+		FIB:            int64(numField(m, "fib_routes")),
+		BGPEstablished: int(numField(m, "bgp_established")),
+		BGPExpected:    int(numField(m, "bgp_expected")),
+		RxBps:          numField(m, "rx_bps"),
+		TxBps:          numField(m, "tx_bps"),
+	}
 }

@@ -73,12 +73,44 @@ func validateDelegatedRole(machineRole UserType, claimedRole UserType) error {
 			return nil
 		}
 	case UserTypeUser, UserTypeProvider, UserTypeNode, UserTypeCluster,
-		UserTypeStat, UserTypeDNS, UserTypeLog, UserTypeAPI, UserTypeAuthority, UserTypeReport:
+		UserTypeStat, UserTypeDNS, UserTypeLog, UserTypeAPI, UserTypeAuthority, UserTypeReport, UserTypeRouter:
 		if claimedRole == machineRole {
 			return nil
 		}
 	}
 	return errors.New("credential is not permitted to delegate the requested role")
+}
+
+// ValidateRouterOrNode authenticates a gRPC caller presenting either router or node credentials,
+// returning the authenticated role, unique nodeId string from metadata, and numeric node ID (when node).
+func ValidateRouterOrNode(ctx context.Context) (role UserType, uniqueId string, numericNodeId int64, err error) {
+	return validateRouterOrNode(ctx, findRequestCredential, findRequestNodeId)
+}
+
+func validateRouterOrNode(ctx context.Context,
+	findCredential func(string) (*models.ApiToken, error),
+	findNodeId func(UserType, string) (int64, error)) (role UserType, uniqueId string, numericNodeId int64, err error) {
+	if ctx == nil {
+		return UserTypeNone, "", 0, errors.New("context should not be nil")
+	}
+	if mockCtx, isMock := ctx.(*MockNodeContext); isMock {
+		return UserTypeNode, "", mockCtx.NodeId, nil
+	}
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return UserTypeNone, "", 0, errors.New("context: need 'nodeId'")
+	}
+	nodeIds := md.Get("nodeid")
+	if len(nodeIds) != 1 || len(nodeIds[0]) == 0 || len(nodeIds[0]) > 256 {
+		return UserTypeNone, "", 0, errors.New("context: need 'nodeId'")
+	}
+	uniqueId = nodeIds[0]
+
+	role, numericNodeId, _, err = validateRequest(ctx, findCredential, findNodeId, UserTypeRouter, UserTypeNode)
+	if err != nil {
+		return UserTypeNone, "", 0, err
+	}
+	return role, uniqueId, numericNodeId, nil
 }
 
 func findRequestCredential(nodeId string) (*models.ApiToken, error) {

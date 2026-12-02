@@ -10,13 +10,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TeaOSLab/EdgeAPI/internal/db/models"
 	"github.com/TeaOSLab/EdgeCommon/pkg/rpc/pb"
 )
 
 var readPrefixes = []string{"Find", "List", "Count", "Check", "Exist", "Read", "Compose", "Sum", "Validate", "Download", "Search", "Lookup"}
 
 // IsReadOnly reports whether a method only reads, by EdgeAPI's naming convention.
+// FindAndInit* methods create missing configuration rows and are treated as mutations.
 func IsReadOnly(method string) bool {
+	if strings.HasPrefix(method, "FindAndInit") {
+		return false
+	}
 	for _, p := range readPrefixes {
 		if strings.HasPrefix(method, p) {
 			return true
@@ -44,33 +49,55 @@ func auditTargets(body []byte) string {
 	return strings.Join(parts, " ")
 }
 
-// Audit records a console change in EdgeAPI's operation log as the admin who made it, as
-// EdgeAdmin did for every action. It runs in the background and never fails the request.
+// Audit records console mutations and denied permission probes in EdgeAPI's operation log.
 func (b *Bridge) Audit(admin *Admin, service, method string, body []byte, ip string, callErr error) {
-	if admin == nil || IsReadOnly(method) {
+	if admin == nil {
+		return
+	}
+	forbidden := errors.Is(callErr, ErrForbidden)
+	if IsReadOnly(method) && !forbidden {
 		return
 	}
 	level, desc := "info", "控制台 "+service+"."+method
-	if t := auditTargets(body); t != "" {
-		desc += " " + t
+	if len(body) <= 2<<20 {
+		if t := auditTargets(body); t != "" {
+			desc += " " + t
+		}
 	}
 	switch {
-	case errors.Is(callErr, ErrForbidden):
+	case forbidden:
 		level = "warn"
 		desc += " 被拒绝：没有权限"
 	case callErr != nil:
 		level = "warn"
 		desc += " 失败：" + callErr.Error()
 	}
-	if len(desc) > 1000 {
-		desc = desc[:1000]
+	desc = truncateRunes(desc, 1000)
+	action := "/api/v1/rpc/" + service + "/" + method
+
+	if b.auditSem != nil {
+		select {
+		case b.auditSem <- struct{}{}:
+		default:
+			log.Printf("audit log dropped (queue full): %s", action)
+			return
+		}
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		signed, err := b.ctx(ctx, admin.ID)
-		if err == nil {
-			_, err = pb.NewLogServiceClient(b.conn()).CreateLog(signed, &pb.CreateLogRequest{Level: level, Description: desc, Action: "/api/v1/rpc/" + service + "/" + method, Ip: ip})
+		if b.auditSem != nil {
+			defer func() { <-b.auditSem }()
+		}
+		var err error
+		if b.local != nil {
+			err = models.SharedLogDAO.CreateLog(nil, "admin", admin.ID, level, desc, action, ip, "", nil)
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			var signed context.Context
+			signed, err = b.ctx(ctx, admin.ID)
+			if err == nil {
+				_, err = pb.NewLogServiceClient(b.conn()).CreateLog(signed, &pb.CreateLogRequest{Level: level, Description: desc, Action: action, Ip: ip})
+			}
 		}
 		if err != nil {
 			log.Printf("audit log: %v", err)

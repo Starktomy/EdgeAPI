@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/TeaOSLab/EdgeAPI/internal/bgp"
 	"github.com/openai/openai-go/v3"
@@ -72,11 +73,13 @@ type Answer struct {
 	Model  string `json:"model"`
 }
 
-const systemPrompt = `你是这套 BGP 骨干网与 CDN 边缘节点的运维助手。只用提供的工具获取事实，不要编造节点、链路或数值；` +
-	`工具没有给出的信息就直说不知道。你只有只读权限：如果需要改动，说明应当提交什么变更（动作、目标、理由），由运维人员在控制台里走变更流程。` +
-	`回答使用用户提问的语言，先给结论，再列依据（引用节点名和观测值），简洁、可执行。` +
-	`如果提供了 propose_change 工具：只有在用户要求改动、或确有必要修复时才调用；它只生成变更和计划，不会执行，` +
-	`调用后说明计划影响的节点和警告，并提醒用户在「变更记录」里审核后执行。`
+const systemPromptBase = `你是这套 BGP 骨干网与 CDN 边缘节点的运维助手。只用提供的工具获取事实，不要编造节点、链路或数值；` +
+	`工具没有给出的信息就直说不知道。回答使用用户提问的语言，先给结论，再列依据（引用节点名和观测值），简洁、可执行。`
+
+const systemPromptReadOnly = systemPromptBase + `你只有只读权限：如果需要改动，说明应当提交什么变更（动作、目标、理由），由运维人员在控制台里走变更流程。`
+
+const systemPromptPropose = systemPromptBase + `你只能通过只读工具查看状态，并可在用户要求改动或确有必要修复时调用 propose_change 起草并生成变更计划（不会执行任何生效动作）；` +
+	`调用后说明计划影响的节点和警告，并提醒用户在「变更记录」里审核。`
 
 func (cfg *ChatConfig) client() openai.Client {
 	opts := []option.RequestOption{option.WithBaseURL(cfg.BaseURL + "/"), option.WithMaxRetries(2), option.WithRequestTimeout(120 * time.Second)}
@@ -117,8 +120,12 @@ func (r *Registry) Ask(ctx context.Context, cfg *ChatConfig, question string, ac
 		}))
 	}
 	client := cfg.client()
+	prompt := systemPromptReadOnly
+	if len(actions) > 0 {
+		prompt = systemPromptPropose
+	}
 	msgs := []openai.ChatCompletionMessageParamUnion{
-		openai.SystemMessage(systemPrompt + "\n当前时间: " + time.Now().UTC().Format(time.RFC3339)),
+		openai.SystemMessage(prompt + "\n当前时间: " + time.Now().UTC().Format(time.RFC3339)),
 		openai.UserMessage(question),
 	}
 	ans := &Answer{Steps: []Step{}, Model: cfg.Model}
@@ -204,8 +211,8 @@ func modelError(err error) error {
 		if msg == "" {
 			msg = http.StatusText(apiErr.StatusCode)
 		}
-		if len(msg) > 300 {
-			msg = msg[:300]
+		if r := []rune(msg); len(r) > 300 {
+			msg = string(r[:300])
 		}
 		return fmt.Errorf("模型服务返回错误 (%d): %s", apiErr.StatusCode, msg)
 	}
@@ -228,7 +235,12 @@ func redactedJSON(v any) string {
 		}
 	}
 	if len(raw) > maxToolResult {
-		return mustJSON(map[string]any{"truncated": true, "partial": string(raw[:maxToolResult])})
+		// Cut on a rune boundary so the model never sees a split UTF-8 sequence.
+		cut := maxToolResult
+		for cut > 0 && !utf8.RuneStart(raw[cut]) {
+			cut--
+		}
+		return mustJSON(map[string]any{"truncated": true, "partial": string(raw[:cut])})
 	}
 	return string(raw)
 }

@@ -8,6 +8,7 @@ package store
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -20,7 +21,8 @@ import (
 )
 
 type Store struct {
-	db *sql.DB
+	db     *sql.DB
+	ownsDB bool
 }
 
 // User is an account row.
@@ -69,10 +71,20 @@ func Open(dsn string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, ownsDB: true}, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+// NewWithDB wraps an existing *sql.DB pool (shared with EdgeAPI) without taking ownership.
+func NewWithDB(db *sql.DB) *Store {
+	return &Store{db: db, ownsDB: false}
+}
+
+func (s *Store) Close() error {
+	if !s.ownsDB || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
 
 var schema = []string{
 	`CREATE TABLE IF NOT EXISTS bgp_inventory (
@@ -104,21 +116,27 @@ var schema = []string{
 	`CREATE TABLE IF NOT EXISTS bgp_observation_samples (
 		node VARCHAR(64) NOT NULL, ts BIGINT NOT NULL, bird_ok TINYINT NOT NULL, cpu DOUBLE NOT NULL, load1 DOUBLE NOT NULL,
 		mem_available BIGINT NOT NULL, fib BIGINT NOT NULL, bgp_established INT NOT NULL, bgp_expected INT NOT NULL,
-		rx_bps DOUBLE NOT NULL, tx_bps DOUBLE NOT NULL, PRIMARY KEY (node, ts))`,
+		rx_bps DOUBLE NOT NULL, tx_bps DOUBLE NOT NULL, PRIMARY KEY (node, ts), KEY idx_ts (ts))`,
 	`CREATE TABLE IF NOT EXISTS bgp_enroll_tokens (
 		token_hash CHAR(64) PRIMARY KEY, node VARCHAR(64) NOT NULL, expires BIGINT NOT NULL, used TINYINT NOT NULL DEFAULT 0)`,
 	`CREATE TABLE IF NOT EXISTS bgp_agents (
-		node VARCHAR(64) PRIMARY KEY, secret_hash CHAR(64) NOT NULL, wg_pubkey VARCHAR(128) NOT NULL DEFAULT '',
-		mgmt_wg_pubkey VARCHAR(128) NOT NULL DEFAULT '', enrolled_at BIGINT NOT NULL, last_seen BIGINT NOT NULL DEFAULT 0)`,
+		node VARCHAR(64) PRIMARY KEY, secret_hash CHAR(64) NOT NULL, api_node_id VARCHAR(64) NOT NULL DEFAULT '',
+		wg_pubkey VARCHAR(128) NOT NULL DEFAULT '', mgmt_wg_pubkey VARCHAR(128) NOT NULL DEFAULT '',
+		enrolled_at BIGINT NOT NULL, last_seen BIGINT NOT NULL DEFAULT 0)`,
 }
 
 // columns added after a table first shipped; Migrate adds any that are missing.
 var columns = []struct{ table, column, ddl string }{
 	// "ai" for change-sets drafted by the AI assistant on an operator's behalf.
 	{"bgp_change_sets", "origin", "ALTER TABLE bgp_change_sets ADD COLUMN origin VARCHAR(16) NOT NULL DEFAULT ''"},
+	{"bgp_agents", "api_node_id", "ALTER TABLE bgp_agents ADD COLUMN api_node_id VARCHAR(64) NOT NULL DEFAULT ''"},
 }
 
-// Migrate creates every table and column if absent.
+var indexes = []struct{ table, index, ddl string }{
+	{"bgp_observation_samples", "idx_ts", "ALTER TABLE bgp_observation_samples ADD INDEX idx_ts (ts)"},
+}
+
+// Migrate creates every table, column and index if absent.
 func (s *Store) Migrate() error {
 	for _, stmt := range schema {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -134,6 +152,18 @@ func (s *Store) Migrate() error {
 		if n == 0 {
 			if _, err := s.db.Exec(c.ddl); err != nil {
 				return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)
+			}
+		}
+	}
+	for _, idx := range indexes {
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND INDEX_NAME=?`,
+			idx.table, idx.index).Scan(&n); err != nil {
+			return fmt.Errorf("migrate: %w", err)
+		}
+		if n == 0 {
+			if _, err := s.db.Exec(idx.ddl); err != nil {
+				return fmt.Errorf("migrate %s.%s: %w", idx.table, idx.index, err)
 			}
 		}
 	}
@@ -431,6 +461,7 @@ type ChangeSet struct {
 	Actor        int64
 	BaseRevision string
 	Status       string
+	Origin       string
 	Plan         json.RawMessage
 }
 
@@ -438,8 +469,8 @@ type ChangeSet struct {
 func (s *Store) GetChangeSet(id string) (*ChangeSet, error) {
 	c := &ChangeSet{}
 	var plan sql.NullString
-	err := s.db.QueryRow(`SELECT id,action,target,payload,actor,base_revision,status,plan FROM bgp_change_sets WHERE id=?`, id).
-		Scan(&c.ID, &c.Action, &c.Target, &c.Payload, &c.Actor, &c.BaseRevision, &c.Status, &plan)
+	err := s.db.QueryRow(`SELECT id,action,target,payload,actor,base_revision,status,origin,plan FROM bgp_change_sets WHERE id=?`, id).
+		Scan(&c.ID, &c.Action, &c.Target, &c.Payload, &c.Actor, &c.BaseRevision, &c.Status, &c.Origin, &plan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errNoRows
 	}
@@ -527,11 +558,85 @@ func (s *Store) EnrollAgent(rawToken, node, wgPub, mgmtPub string) (string, erro
 func (s *Store) AuthAgent(node, rawSecret string) bool {
 	var hash string
 	err := s.db.QueryRow(`SELECT secret_hash FROM bgp_agents WHERE node=?`, node).Scan(&hash)
-	if err != nil || hash != sha256hex(rawSecret) {
+	want := sha256hex(rawSecret)
+	if err != nil || subtle.ConstantTimeCompare([]byte(hash), []byte(want)) != 1 {
 		return false
 	}
 	_, _ = s.db.Exec(`UPDATE bgp_agents SET last_seen=? WHERE node=?`, now(), node)
 	return true
+}
+
+// EnrollAgentWithAPINode atomically consumes a one-time enrollment token for node and records
+// its WireGuard public keys and EdgeAPI api_node_id binding. It returns the api_node_id the
+// node was bound to before, so the caller can revoke a replaced credential.
+func (s *Store) EnrollAgentWithAPINode(rawToken, node, apiNodeID, wgPub, mgmtPub string) (previous string, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var storedNode string
+	var expires int64
+	var used int
+	err = tx.QueryRow(`SELECT node,expires,used FROM bgp_enroll_tokens WHERE token_hash=? FOR UPDATE`, sha256hex(rawToken)).
+		Scan(&storedNode, &expires, &used)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", errNoRows
+	}
+	if err != nil {
+		return "", err
+	}
+	if used == 1 || expires < now() || storedNode != node {
+		return "", errNoRows
+	}
+	if _, err := tx.Exec(`UPDATE bgp_enroll_tokens SET used=1 WHERE token_hash=?`, sha256hex(rawToken)); err != nil {
+		return "", err
+	}
+	err = tx.QueryRow(`SELECT api_node_id FROM bgp_agents WHERE node=? FOR UPDATE`, node).Scan(&previous)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if _, err := tx.Exec(`INSERT INTO bgp_agents(node,secret_hash,api_node_id,wg_pubkey,mgmt_wg_pubkey,enrolled_at,last_seen)
+		VALUES(?,'',?,?,?,?,0) ON DUPLICATE KEY UPDATE api_node_id=VALUES(api_node_id),
+		wg_pubkey=VALUES(wg_pubkey),mgmt_wg_pubkey=VALUES(mgmt_wg_pubkey),enrolled_at=VALUES(enrolled_at)`,
+		node, apiNodeID, wgPub, mgmtPub, now()); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return previous, nil
+}
+
+// AgentNodeByAPINodeID resolves the BGP inventory node bound to an EdgeAPI nodeId.
+func (s *Store) AgentNodeByAPINodeID(apiNodeID string) (string, error) {
+	if apiNodeID == "" {
+		return "", errNoRows
+	}
+	var node string
+	err := s.db.QueryRow(`SELECT node FROM bgp_agents WHERE api_node_id=?`, apiNodeID).Scan(&node)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", errNoRows
+	}
+	return node, err
+}
+
+// NodeByCDNNodeID resolves the BGP inventory node linked to a numeric CDN node ID.
+func (s *Store) NodeByCDNNodeID(cdnNodeID int64) (string, error) {
+	if cdnNodeID <= 0 {
+		return "", errNoRows
+	}
+	var node string
+	err := s.db.QueryRow(`SELECT node FROM bgp_node_links WHERE cdn_node_id=?`, cdnNodeID).Scan(&node)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", errNoRows
+	}
+	return node, err
+}
+
+// TouchAgentLastSeen updates last_seen for an enrolled router agent.
+func (s *Store) TouchAgentLastSeen(node string) {
+	_, _ = s.db.Exec(`UPDATE bgp_agents SET last_seen=? WHERE node=?`, now(), node)
 }
 
 // IsNotFound reports whether err is the store's not-found sentinel.

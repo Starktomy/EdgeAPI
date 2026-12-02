@@ -20,6 +20,7 @@ const (
 	UserTypeAPI       = "api"
 	UserTypeAuthority = "authority"
 	UserTypeReport    = "report"
+	UserTypeRouter    = "router"
 )
 
 // Wrap 包装错误

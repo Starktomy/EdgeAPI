@@ -535,6 +535,10 @@ func (this *APINode) registerServices(server *grpc.Server) {
 		pb.RegisterUpdatingServerListServiceServer(server, instance)
 		this.rest(instance)
 	}
+	{
+		var instance = this.serviceInstance(&services.RouterAgentService{}).(*services.RouterAgentService)
+		pb.RegisterRouterAgentServiceServer(server, instance)
+	}
 
 	APINodeServicesRegister(this, server)
 
@@ -544,11 +548,26 @@ func (this *APINode) registerServices(server *grpc.Server) {
 		if index >= 0 {
 			serviceName = serviceName[index+1:]
 		}
+		if serviceName == "RouterAgentService" {
+			continue
+		}
 		_, ok := restServicesMap[serviceName]
 		if !ok {
 			panic("can not find service '" + serviceName + "' in rest")
 		}
 	}
+}
+
+func (this *APINode) initAllServices() {
+	tempServer := grpc.NewServer()
+	this.registerServices(tempServer)
+}
+
+func (this *APINode) serviceByName(name string) (any, bool) {
+	this.serviceInstanceLocker.Lock()
+	defer this.serviceInstanceLocker.Unlock()
+	v, ok := this.serviceNameMap[name]
+	return v, ok
 }
 
 func (this *APINode) rest(instance interface{}) {
@@ -579,5 +598,12 @@ func (this *APINode) serviceInstance(instance interface{}) interface{} {
 	}
 
 	this.serviceInstanceMap[typeName] = instance
+	shortName := typeName
+	if idx := strings.LastIndex(shortName, "."); idx >= 0 {
+		shortName = shortName[idx+1:]
+	}
+	if this.serviceNameMap != nil {
+		this.serviceNameMap[shortName] = instance
+	}
 	return instance
 }

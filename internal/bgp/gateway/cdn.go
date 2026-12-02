@@ -129,7 +129,7 @@ func (g *Gateway) cdnLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	ipKey, userKey := "ip:"+clientIP(r), "user:"+strings.ToLower(body.Username)
+	ipKey, userKey := "ip:"+g.effectiveClientIP(r), "user:"+strings.ToLower(body.Username)
 	if g.limiter.blocked(ipKey, userKey) {
 		writeErr(w, http.StatusTooManyRequests, "登录失败次数过多，请 15 分钟后再试")
 		return
@@ -160,7 +160,7 @@ func (g *Gateway) cdnLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: tok, Path: "/", HttpOnly: true,
-		Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL.Seconds())})
+		Secure: g.isSecureRequest(r), SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL.Seconds())})
 	g.Store.Audit(admin.Username, "login", "", nil)
 	writeJSON(w, http.StatusOK, map[string]any{"username": admin.Username, "role": bgpRole(admin), "csrf": csrf,
 		"must_change_password": false, "admin": adminInfo(admin)})
@@ -212,10 +212,10 @@ func (g *Gateway) rpc(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	out, err := g.CDN.Call(ctx, admin, service, method, body)
 	if err == nil && service == "SysSettingService" && method == "UpdateSysSetting" {
-		cpbridge.ResetSecurityCache()
+		g.CDN.ResetSecurityCache()
 	}
 	if !errors.Is(err, cpbridge.ErrNotFound) {
-		g.CDN.Audit(admin, service, method, body, clientIP(r), err)
+		g.CDN.Audit(admin, service, method, body, g.effectiveClientIP(r), err)
 	}
 	if err != nil {
 		writeRPCError(w, err)

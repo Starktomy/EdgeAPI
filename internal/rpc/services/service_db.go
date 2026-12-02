@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"regexp"
 	"strings"
 
 	"github.com/TeaOSLab/EdgeAPI/internal/errors"
@@ -9,6 +10,8 @@ import (
 	"github.com/iwind/TeaGo/dbs"
 	"github.com/iwind/TeaGo/lists"
 )
+
+var sqlIdentRe = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 
 // DBService 数据库相关服务
 type DBService struct {
@@ -74,7 +77,7 @@ func (this *DBService) DeleteDBTable(ctx context.Context, req *pb.DeleteDBTableR
 	}
 
 	// 检查是否能够删除
-	if !strings.HasPrefix(strings.ToLower(req.DbTable), "edgehttpaccesslogs_") {
+	if !sqlIdentRe.MatchString(req.DbTable) || !strings.HasPrefix(strings.ToLower(req.DbTable), "edgehttpaccesslogs_") {
 		return nil, errors.New("forbidden to delete the table")
 	}
 
@@ -90,6 +93,9 @@ func (this *DBService) TruncateDBTable(ctx context.Context, req *pb.TruncateDBTa
 	_, err := this.ValidateAdmin(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if !sqlIdentRe.MatchString(req.DbTable) {
+		return nil, errors.New("invalid table name")
 	}
 
 	db, err := dbs.Default()

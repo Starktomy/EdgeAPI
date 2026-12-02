@@ -1,0 +1,17 @@
+enabled: true
+listen: 127.0.0.1:8090
+tls:
+  certFile: ""
+  keyFile: ""
+trustedProxies:
+  - 127.0.0.1/32
+  - ::1/128
+secureCookie: auto
+staticDir: ./console
+bgp:
+  enabled: true
+  devSeed: false
+ai:
+  baseURL: ""
+  model: ""
+  apiKey: ""

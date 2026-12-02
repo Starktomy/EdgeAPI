@@ -259,7 +259,7 @@ func (this *DBNodeService) DeleteDBNodeTable(ctx context.Context, req *pb.Delete
 	}()
 
 	// 检查是否能够删除
-	if !strings.HasPrefix(strings.ToLower(req.DbNodeTable), "edgehttpaccesslogs_") && !strings.HasPrefix(strings.ToLower(req.DbNodeTable), "edgensaccesslogs_") {
+	if !sqlIdentRe.MatchString(req.DbNodeTable) || (!strings.HasPrefix(strings.ToLower(req.DbNodeTable), "edgehttpaccesslogs_") && !strings.HasPrefix(strings.ToLower(req.DbNodeTable), "edgensaccesslogs_")) {
 		return nil, errors.New("unable to delete the table")
 	}
 
@@ -275,6 +275,9 @@ func (this *DBNodeService) TruncateDBNodeTable(ctx context.Context, req *pb.Trun
 	_, err := this.ValidateAdmin(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if !sqlIdentRe.MatchString(req.DbNodeTable) {
+		return nil, errors.New("invalid table name")
 	}
 
 	var tx = this.NullTx()

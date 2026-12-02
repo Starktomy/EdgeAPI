@@ -79,7 +79,7 @@ func (this *UserAccessKeyService) FindAllEnabledUserAccessKeys(ctx context.Conte
 
 // DeleteUserAccessKey 删除AccessKey
 func (this *UserAccessKeyService) DeleteUserAccessKey(ctx context.Context, req *pb.DeleteUserAccessKeyRequest) (*pb.RPCSuccess, error) {
-	_, userId, err := this.ValidateAdminAndUser(ctx, true)
+	adminId, userId, err := this.ValidateAdminAndUser(ctx, true)
 	if err != nil {
 		return nil, err
 	}
@@ -93,6 +93,16 @@ func (this *UserAccessKeyService) DeleteUserAccessKey(ctx context.Context, req *
 		}
 		if !ok {
 			return nil, this.PermissionError()
+		}
+	} else {
+		accessKey, err := models.SharedUserAccessKeyDAO.FindEnabledUserAccessKey(tx, req.UserAccessKeyId)
+		if err != nil {
+			return nil, err
+		}
+		if accessKey != nil && (int64(accessKey.UserId) > 0 || int64(accessKey.AdminId) != adminId) {
+			if _, err = this.ValidateSuperAdmin(ctx); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -105,7 +115,7 @@ func (this *UserAccessKeyService) DeleteUserAccessKey(ctx context.Context, req *
 
 // UpdateUserAccessKeyIsOn 设置是否启用AccessKey
 func (this *UserAccessKeyService) UpdateUserAccessKeyIsOn(ctx context.Context, req *pb.UpdateUserAccessKeyIsOnRequest) (*pb.RPCSuccess, error) {
-	_, userId, err := this.ValidateAdminAndUser(ctx, true)
+	adminId, userId, err := this.ValidateAdminAndUser(ctx, true)
 	if err != nil {
 		return nil, err
 	}
@@ -119,6 +129,16 @@ func (this *UserAccessKeyService) UpdateUserAccessKeyIsOn(ctx context.Context, r
 		}
 		if !ok {
 			return nil, this.PermissionError()
+		}
+	} else {
+		accessKey, err := models.SharedUserAccessKeyDAO.FindEnabledUserAccessKey(tx, req.UserAccessKeyId)
+		if err != nil {
+			return nil, err
+		}
+		if accessKey != nil && (int64(accessKey.UserId) > 0 || int64(accessKey.AdminId) != adminId) {
+			if _, err = this.ValidateSuperAdmin(ctx); err != nil {
+				return nil, err
+			}
 		}
 	}
 

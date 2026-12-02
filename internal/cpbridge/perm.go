@@ -42,7 +42,7 @@ var sensitiveFields = map[protoreflect.FullName]string{
 	"pb.NodeCluster.secret":              "node",
 	"pb.ACMEProviderAccount.eabKey":      "server",
 	"pb.UserAccessKey.secret":            "user",
-	"pb.Login.paramsJSON":                "admin",
+	"pb.Login.paramsJSON":                "super",
 	"pb.MessageMediaInstance.paramsJSON": "admin",
 	"pb.APINode.secret":                  "super",
 	"pb.DBNode.password":                 "super",
@@ -94,8 +94,73 @@ func AllowArgs(a *Admin, key string, req protoreflect.Message) bool {
 			}
 		}
 		return false
+
+	case "LoginService/FindEnabledLogin":
+		if !a.Allow("user") {
+			return false
+		}
+		return int64Field(req, "adminId") == 0 && int64Field(req, "userId") > 0
+
+	case "LoginService/UpdateLogin":
+		if !a.Allow("user") {
+			return false
+		}
+		fd := req.Descriptor().Fields().ByName("login")
+		if fd == nil || !req.Has(fd) {
+			return false
+		}
+		login := req.Get(fd).Message()
+		return int64Field(login, "adminId") == 0 && int64Field(login, "userId") > 0
+
+	case "UserAccessKeyService/CreateUserAccessKey",
+		"UserAccessKeyService/FindAllEnabledUserAccessKeys",
+		"UserAccessKeyService/CountAllEnabledUserAccessKeys":
+		if !a.Allow("user") {
+			return false
+		}
+		return int64Field(req, "adminId") == 0 && int64Field(req, "userId") > 0
+
+	case "UserAccessKeyService/DeleteUserAccessKey",
+		"UserAccessKeyService/UpdateUserAccessKeyIsOn":
+		return a.Allow("user")
 	}
 	return true
+}
+
+func int64Field(m protoreflect.Message, name protoreflect.Name) int64 {
+	fd := m.Descriptor().Fields().ByName(name)
+	if fd == nil {
+		return 0
+	}
+	return m.Get(fd).Int()
+}
+
+// superOnlyMethods overrides methodModules for destructive DB/infrastructure operations that
+// EdgeAdmin previously gated via UI/handler constraints not present in raw RPCs.
+var superOnlyMethods = map[string]bool{
+	"DBService/DeleteDBTable":           true,
+	"DBService/TruncateDBTable":         true,
+	"DBNodeService/DeleteDBNodeTable":   true,
+	"DBNodeService/TruncateDBNodeTable": true,
+	"DBNodeService/CreateDBNode":        true,
+	"DBNodeService/UpdateDBNode":        true,
+	"DBNodeService/DeleteDBNode":        true,
+}
+
+// narrowedMethods tightens generated module grants where a secondary module had indirect UI
+// overlap that would allow cross-module credential/control abuse over raw RPC.
+var narrowedMethods = map[string][]string{
+	"NodeService/SendCommandToNode":                      {"node"},
+	"SSLPolicyService/CreateSSLPolicy":                   {"server"},
+	"SSLPolicyService/UpdateSSLPolicy":                   {"server"},
+	"SSLPolicyService/FindEnabledSSLPolicyConfig":        {"server"},
+	"LoginService/FindEnabledLogin":                      {"user"},
+	"LoginService/UpdateLogin":                           {"user"},
+	"UserAccessKeyService/CreateUserAccessKey":           {"user"},
+	"UserAccessKeyService/FindAllEnabledUserAccessKeys":  {"user"},
+	"UserAccessKeyService/CountAllEnabledUserAccessKeys": {"user"},
+	"UserAccessKeyService/DeleteUserAccessKey":           {"user"},
+	"UserAccessKeyService/UpdateUserAccessKeyIsOn":       {"user"},
 }
 
 // extraGrants are methods the console uses that EdgeAdmin reached another way, granted to the
@@ -105,17 +170,28 @@ var extraGrants = map[string][]string{
 	// EdgeAdmin removed one address by disabling all of a node's addresses and recreating the
 	// rest (DisableAllNodeIPAddressesWithNodeId, granted to "node").
 	"NodeIPAddressService/DisableNodeIPAddress": {"node"},
+	// Branding (adminUIConfig) is readable by every signed-in admin; AllowArgs enforces codes.
+	"SysSettingService/ReadSysSetting": {"common"},
+	// AllowArgs restricts UpdateSysSetting to node/user setting codes for those modules.
+	"SysSettingService/UpdateSysSetting": {"node", "user"},
+	// Site settings optimization section is part of the server module UI.
+	"HTTPWebService/UpdateHTTPWebOptimization": {"server"},
+	// Cluster DNS bindings page needs available DNS providers for DNS-module admins.
+	"DNSProviderService/FindAllEnabledDNSProviders": {"dns"},
+	// Cluster policies tab needs cache and WAF policy lists for node-module admins.
+	"HTTPCachePolicyService/ListEnabledHTTPCachePolicies":       {"node"},
+	"HTTPFirewallPolicyService/ListEnabledHTTPFirewallPolicies": {"node"},
 }
 
 // selfMethods act on the caller's own account. EdgeAdmin's profile pages pin their adminId to
 // the session; the bridge does the same for every non-super caller, so a profile edit can never
-// reach another account (such as a super admin's password).
+// reach another account (such as a super admin's password). Password changes go through
+// POST /api/v1/auth/password instead of UpdateAdminLogin.
 var selfMethods = map[string]bool{
 	"AdminService/FindEnabledAdmin":      true,
 	"AdminService/FindAdminFullname":     true,
 	"AdminService/ComposeAdminDashboard": true,
 	"AdminService/UpdateAdminInfo":       true,
-	"AdminService/UpdateAdminLogin":      true,
 	"AdminService/UpdateAdminTheme":      true,
 	"AdminService/UpdateAdminLang":       true,
 }
@@ -140,13 +216,25 @@ func Authorize(a *Admin, key string) Decision {
 	if a.IsSuper {
 		return AllowAsIs
 	}
+	if superOnlyMethods[key] {
+		return Deny
+	}
 	if selfMethods[key] {
 		return AllowAsSelf
 	}
 	if strings.HasPrefix(key, "AdminService/") && key != "AdminService/CheckAdminUsername" && key != "AdminService/CountAllEnabledAdmins" {
 		return Deny
 	}
-	for _, m := range append(methodModules[key], extraGrants[key]...) {
+	mods, narrowed := narrowedMethods[key]
+	if !narrowed {
+		mods = methodModules[key]
+	}
+	for _, m := range mods {
+		if a.Allow(m) {
+			return AllowAsIs
+		}
+	}
+	for _, m := range extraGrants[key] {
 		if a.Allow(m) {
 			return AllowAsIs
 		}

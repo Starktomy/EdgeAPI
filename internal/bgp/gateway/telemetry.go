@@ -1,12 +1,11 @@
 package gateway
 
 import (
-	"encoding/base64"
-	"encoding/json"
 	"math"
 	"net/http"
 	"time"
 
+	"github.com/TeaOSLab/EdgeAPI/internal/bgp"
 	"github.com/TeaOSLab/EdgeAPI/internal/bgp/store"
 )
 
@@ -14,57 +13,26 @@ import (
 // Agents report every 15 s; the change preflight applies its own, stricter 30 s window.
 const staleAfter = 90 * time.Second
 
-func isWireGuardKey(s string) bool {
-	raw, err := base64.StdEncoding.DecodeString(s)
-	return err == nil && len(raw) == 32
-}
+func isWireGuardKey(s string) bool { return bgp.IsWireGuardKey(s) }
 
-// normalizeObservation stamps an agent report with the control plane's own clock, so a node
-// with a wrong clock (or a replayed report) cannot pass the freshness gate, and drops fields
-// that only the control plane may set.
 func normalizeObservation(raw []byte, at time.Time) (map[string]any, error) {
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
-		return nil, errBadObservation
-	}
-	m["received_at"] = float64(at.Unix())
-	age, _ := m["source_snapshot_age_seconds"].(float64)
-	m["source_snapshot_age_seconds"] = math.Min(math.Max(age, 0), 3600)
-	delete(m, "cdn_healthy") // derived from the CDN node link, never self-reported
-	delete(m, "stale")
-	return m, nil
+	return bgp.NormalizeObservation(raw, at, false)
 }
 
-type observationError string
-
-func (e observationError) Error() string { return string(e) }
-
-const errBadObservation = observationError("observation must be a JSON object")
-
-func num(m map[string]any, key string) float64 {
-	v, _ := m[key].(float64)
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0
-	}
-	return v
-}
-
-func sampleOf(m map[string]any) store.Sample {
-	ok, _ := m["bird_ok"].(bool)
-	return store.Sample{
-		BirdOK: ok, CPU: num(m, "cpu_percent"), Load1: num(m, "load1"), MemAvailable: int64(num(m, "mem_available_bytes")),
-		FIB: int64(num(m, "fib_routes")), BGPEstablished: int(num(m, "bgp_established")), BGPExpected: int(num(m, "bgp_expected")),
-		RxBps: num(m, "rx_bps"), TxBps: num(m, "tx_bps"),
-	}
-}
+func sampleOf(m map[string]any) store.Sample { return store.SampleOf(m) }
 
 // markStale flags an observation whose last report is older than staleAfter: the node is then
 // shown (and diagnosed) as unreachable rather than with its last known, possibly green, state.
 func markStale(m map[string]any, now time.Time) {
 	received, ok := m["received_at"].(float64)
+	if !ok || received <= 0 {
+		m["stale"] = true
+		m["management_reachable"] = false
+		return
+	}
 	age := now.Sub(time.Unix(int64(received), 0))
 	m["age_seconds"] = math.Round(age.Seconds())
-	if !ok || age > staleAfter {
+	if age > staleAfter {
 		m["stale"] = true
 		m["management_reachable"] = false
 	}

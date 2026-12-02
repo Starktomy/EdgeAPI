@@ -1,7 +1,7 @@
-// Package cpbridge lets the console use EdgeAPI's CDN services the way EdgeAdmin does: as an
-// admin-type API client that signs each call for the signed-in administrator. Calls are
-// generic (any "Service/Method" from the pb descriptors) but each one is authorized against
-// the module grants EdgeAdmin applied to the same method.
+// Package cpbridge lets the console use EdgeAPI's CDN services as an authenticated
+// administrator principal. Calls are generic (any "Service/Method" from the pb descriptors)
+// and run either in-process against EdgeAPI's service instances (NewLocal) or over gRPC
+// against an EdgeAPI endpoint (Dial).
 package cpbridge
 
 import (
@@ -22,6 +22,7 @@ import (
 
 	"github.com/TeaOSLab/EdgeCommon/pkg/rpc/pb"
 	"github.com/TeaOSLab/EdgeCommon/pkg/rpcauth"
+	"github.com/TeaOSLab/EdgeCommon/pkg/systemconfigs"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
@@ -35,7 +36,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Config is EdgeAdmin's api_admin.yaml, so the console can reuse an existing admin node.
+// Config is EdgeAdmin's api_admin.yaml, used only when dialing a remote EdgeAPI over gRPC.
 type Config struct {
 	OldRPC struct {
 		Endpoints []string `yaml:"endpoints"`
@@ -64,8 +65,10 @@ func LoadConfig(path string) (*Config, error) {
 	return cfg, nil
 }
 
-// Bridge is a connected admin-type client of EdgeAPI.
+// Bridge dispatches console CDN calls either in-process (local != nil) or over gRPC.
 type Bridge struct {
+	local ServiceLookup
+
 	cfg   *Config
 	conns []*grpc.ClientConn
 	next  int
@@ -74,13 +77,27 @@ type Bridge struct {
 	admins    map[int64]*Admin
 	adminsAt  time.Time
 	usedSteps map[int64]int64
+
+	secMu      sync.Mutex
+	secConfig  *systemconfigs.SecurityConfig
+	secFetched time.Time
+
+	cdnMu    sync.Mutex
+	cdnCache map[int64]cdnEntry
+
+	auditSem chan struct{}
 }
 
 const adminCacheTTL = 30 * time.Second
 
 // Dial connects to every configured endpoint with EdgeAdmin's transport policy.
 func Dial(cfg *Config) (*Bridge, error) {
-	b := &Bridge{cfg: cfg, usedSteps: map[int64]int64{}}
+	b := &Bridge{
+		cfg:       cfg,
+		usedSteps: map[int64]int64{},
+		cdnCache:  map[int64]cdnEntry{},
+		auditSem:  make(chan struct{}, 32),
+	}
 	for _, endpoint := range cfg.RPCEndpoints {
 		u, err := url.Parse(endpoint)
 		if err != nil {
@@ -123,7 +140,7 @@ func transportCredentials(u *url.URL) (credentials.TransportCredentials, error) 
 	return nil, errors.New("RPC endpoints must use HTTPS")
 }
 
-// Close releases the connections.
+// Close releases any gRPC connections.
 func (b *Bridge) Close() {
 	for _, c := range b.conns {
 		_ = c.Close()
@@ -182,6 +199,10 @@ func (b *Bridge) Call(parent context.Context, admin *Admin, service, method stri
 	if md == nil || md.IsStreamingClient() || md.IsStreamingServer() {
 		return nil, ErrNotFound
 	}
+	if b.local != nil {
+		return b.localCall(parent, admin, service, method, key, decision, md, body)
+	}
+
 	in := dynamicpb.NewMessage(md.Input())
 	if err := decodeMessage(body, in); err != nil {
 		return nil, fmt.Errorf("invalid request: %w", err)
@@ -207,6 +228,9 @@ func (b *Bridge) Call(parent context.Context, admin *Admin, service, method stri
 
 // Admin returns the current module grants of an enabled admin, or nil if it no longer exists.
 func (b *Bridge) Admin(ctx context.Context, adminID int64) (*Admin, error) {
+	if b.local != nil {
+		return b.localAdmin(adminID)
+	}
 	b.mu.Lock()
 	fresh := time.Since(b.adminsAt) < adminCacheTTL
 	a := b.admins[adminID]
@@ -244,6 +268,9 @@ var ErrBadCredentials = errors.New("bad credentials")
 
 // Login checks an EdgeAPI admin's password and, when the account has OTP enabled, the code.
 func (b *Bridge) Login(ctx context.Context, username, password, otpCode string) (*Admin, error) {
+	if b.local != nil {
+		return b.localLogin(ctx, username, password, otpCode)
+	}
 	sys, err := b.ctx(ctx, 0)
 	if err != nil {
 		return nil, err
@@ -326,6 +353,9 @@ func totp(key []byte, step int64) string {
 
 // ChangePassword re-checks the current password, then updates the admin's own login.
 func (b *Bridge) ChangePassword(ctx context.Context, admin *Admin, current, next string) error {
+	if b.local != nil {
+		return b.localChangePassword(admin, current, next)
+	}
 	sys, err := b.ctx(ctx, 0)
 	if err != nil {
 		return err

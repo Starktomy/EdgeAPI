@@ -15,17 +15,25 @@ import (
 
 // Each question can cost several model calls, so each user gets a bounded number per hour.
 const asksPerHour = 30
+const maxConcurrentAsks = 2
 
 type askLimiter struct {
-	mu   sync.Mutex
-	used map[string][]time.Time
+	mu       sync.Mutex
+	used     map[string][]time.Time
+	inFlight map[string]int
 }
 
-func (l *askLimiter) take(user string) bool {
+func (l *askLimiter) take(user string) (func(), bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.used == nil {
 		l.used = map[string][]time.Time{}
+	}
+	if l.inFlight == nil {
+		l.inFlight = map[string]int{}
+	}
+	if l.inFlight[user] >= maxConcurrentAsks {
+		return nil, false
 	}
 	cutoff := time.Now().Add(-time.Hour)
 	kept := l.used[user][:0]
@@ -36,10 +44,17 @@ func (l *askLimiter) take(user string) bool {
 	}
 	if len(kept) >= asksPerHour {
 		l.used[user] = kept
-		return false
+		return nil, false
 	}
 	l.used[user] = append(kept, time.Now())
-	return true
+	l.inFlight[user]++
+	return func() {
+		l.mu.Lock()
+		if l.inFlight[user] > 0 {
+			l.inFlight[user]--
+		}
+		l.mu.Unlock()
+	}, true
 }
 
 func (g *Gateway) aiStatus(w http.ResponseWriter, r *http.Request) {
@@ -47,7 +62,7 @@ func (g *Gateway) aiStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	su := g.current(r)
-	canPropose := su != nil && (su.Role == "operator" || su.Role == "admin")
+	canPropose := su != nil && !su.MustChangePassword && (su.Role == "operator" || su.Role == "admin")
 	out := map[string]any{"configured": g.AI != nil, "tools": len(g.ai.Schemas()), "can_propose": canPropose}
 	if g.AI != nil {
 		out["model"] = g.AI.Model
@@ -72,14 +87,16 @@ func (g *Gateway) aiAsk(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	if !g.asks.take(su.Username) {
-		writeErr(w, http.StatusTooManyRequests, "提问过于频繁，请稍后再试")
+	release, ok := g.asks.take(su.Username)
+	if !ok {
+		writeErr(w, http.StatusTooManyRequests, "提问过于频繁或并发过多，请稍后再试")
 		return
 	}
+	defer release()
 	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Minute)
 	defer cancel()
 	var actions []*aiops.Tool
-	if su.Role == "operator" || su.Role == "admin" {
+	if !su.MustChangePassword && (su.Role == "operator" || su.Role == "admin") {
 		actions = append(actions, g.proposeTool(su))
 	}
 	ans, err := g.ai.Ask(ctx, g.AI, body.Question, actions...)
@@ -110,7 +127,14 @@ var aiLinkFields = map[string]bool{
 	"bfd_interval_ms": true, "bfd_multiplier": true, "enabled": true,
 }
 
-const proposeSchema = `{"type":"object","properties":{
+const proposeSchemaOperator = `{"type":"object","properties":{
+"action":{"type":"string","enum":["drain_node","restore_node","edit_link"],"description":"drain_node/restore_node take only target; edit_link takes payload"},
+"target":{"type":"string","description":"node name for drain_node and restore_node"},
+"payload":{"type":"object","description":"edit_link: {source,target,cost?,reverse_cost?,tier?,bfd_interval_ms?,bfd_multiplier?,enabled?}"},
+"reason":{"type":"string","description":"one sentence on why, shown to the reviewer"}},
+"required":["action","reason"],"additionalProperties":false}`
+
+const proposeSchemaAdmin = `{"type":"object","properties":{
 "action":{"type":"string","enum":["drain_node","restore_node","edit_link","edit_node"],"description":"drain_node/restore_node take only target; edit_link takes payload; edit_node takes target and payload"},
 "target":{"type":"string","description":"node name for drain_node, restore_node and edit_node"},
 "payload":{"type":"object","description":"edit_link: {source,target,cost?,reverse_cost?,tier?,bfd_interval_ms?,bfd_multiplier?,enabled?}; edit_node: {display_name?,location?,kernel_full_table?,wireguard_mtu?,ospf_hello_seconds?,ospf_dead_count?,bfd_interval_ms?,bfd_multiplier?}"},
@@ -118,10 +142,18 @@ const proposeSchema = `{"type":"object","properties":{
 "required":["action","reason"],"additionalProperties":false}`
 
 func (g *Gateway) proposeTool(su *store.SessionUser) *aiops.Tool {
+	schema := proposeSchemaOperator
+	if su.Role == "admin" {
+		schema = proposeSchemaAdmin
+	}
+	var proposals int
 	return aiops.NewActionTool("propose_change",
 		"Draft a change-set and run its plan (validation, transport guard, preflight on fresh observations). Nothing is applied: a human reviews and applies it in the console.",
-		json.RawMessage(proposeSchema),
+		json.RawMessage(schema),
 		func(args json.RawMessage) (any, error) {
+			if proposals >= 2 {
+				return nil, fmt.Errorf("at most 2 change proposals per question")
+			}
 			var in struct {
 				Action  string          `json:"action"`
 				Target  string          `json:"target"`
@@ -143,6 +175,7 @@ func (g *Gateway) proposeTool(su *store.SessionUser) *aiops.Tool {
 			if cerr != nil {
 				return nil, cerr
 			}
+			proposals++
 			if in.Reason != "" {
 				g.Store.Audit(su.Username, "ai_proposal", id, map[string]string{"reason": truncate(in.Reason, 500)})
 			}

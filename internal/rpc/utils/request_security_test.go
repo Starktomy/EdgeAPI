@@ -59,6 +59,9 @@ func TestSecurityRequestRoleDelegation(t *testing.T) {
 		{"admin role", UserTypeAdmin, UserTypeAdmin, true},
 		{"admin installation API delegation", UserTypeAdmin, UserTypeAPI, true},
 		{"API cannot become admin", UserTypeAPI, UserTypeAdmin, false},
+		{"router role", UserTypeRouter, UserTypeRouter, true},
+		{"router cannot become node", UserTypeRouter, UserTypeNode, false},
+		{"router cannot become admin", UserTypeRouter, UserTypeAdmin, false},
 		{"unknown credential role", "invalid", "invalid", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -139,5 +142,31 @@ func TestSecurityLegacyTokensRequireMigrationFlagAndFreshTimestamp(t *testing.T)
 	}
 	if _, err := authenticateClaims(valid+"tampered", secret, "node"); err == nil {
 		t.Fatal("invalid v2 signature fell back to legacy authentication")
+	}
+}
+
+func TestSecurityValidateRouterOrNodeAndConsoleContext(t *testing.T) {
+	const secret = "security-test-secret-at-least-32-bytes"
+	routerCtx := signedRequestContext(t, "router-1", secret, UserTypeRouter, 0)
+	role, uniqueId, numId, err := validateRouterOrNode(routerCtx, func(string) (*models.ApiToken, error) {
+		return &models.ApiToken{NodeId: "router-1", Secret: secret, Role: UserTypeRouter}, nil
+	}, func(UserType, string) (int64, error) { return 0, nil })
+	if err != nil || role != UserTypeRouter || uniqueId != "router-1" || numId != 0 {
+		t.Fatalf("router auth failed: role=%q unique=%q num=%d err=%v", role, uniqueId, numId, err)
+	}
+
+	userCtx := signedRequestContext(t, "user-1", secret, UserTypeUser, 42)
+	if _, _, _, err := validateRouterOrNode(userCtx, func(string) (*models.ApiToken, error) {
+		return &models.ApiToken{NodeId: "user-1", Secret: secret, Role: UserTypeUser}, nil
+	}, func(UserType, string) (int64, error) { return 0, nil }); err == nil {
+		t.Fatal("user credential must not satisfy ValidateRouterOrNode")
+	}
+
+	consoleCtx := NewConsoleContext(context.Background(), 7)
+	if IsRest(consoleCtx) {
+		t.Fatal("console context must not be classified as external REST")
+	}
+	if !IsRest(NewPlainContext(UserTypeAdmin, 7)) {
+		t.Fatal("plain REST context should report IsRest=true")
 	}
 }

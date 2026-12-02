@@ -52,6 +52,7 @@ var sharedAPIConfig *configs.APIConfig = nil
 
 type APINode struct {
 	serviceInstanceMap    map[string]any
+	serviceNameMap        map[string]any
 	serviceInstanceLocker sync.Mutex
 
 	sock *gosock.Sock
@@ -67,6 +68,7 @@ type APINode struct {
 func NewAPINode() *APINode {
 	return &APINode{
 		serviceInstanceMap: map[string]any{},
+		serviceNameMap:     map[string]any{},
 		sock:               gosock.NewTmpSock(teaconst.ProcessName),
 
 		issues:     []*StartIssue{},
@@ -189,6 +191,10 @@ func (this *APINode) Start() {
 	// 访问日志存储管理器
 	this.setProgress("ACCESS_LOG_STORAGES", "正在启动访问日志存储器")
 	this.startAccessLogStorages()
+
+	// 初始化全部RPC服务实例并启动内置BGP与控制台服务
+	this.initAllServices()
+	this.startBGPAndConsole()
 
 	// 监听RPC服务
 	this.setProgress("LISTEN_PORT", "正在启动监听端口")
