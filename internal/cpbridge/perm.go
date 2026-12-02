@@ -2,6 +2,8 @@ package cpbridge
 
 import (
 	"strings"
+
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // Admin is the signed-in console principal as EdgeAPI describes it.
@@ -25,6 +27,34 @@ func (a *Admin) Allow(module string) bool {
 		}
 	}
 	return false
+}
+
+// sensitiveFields are response fields that carry credentials. A caller sees them only with the
+// module that owns them: a server-module admin listing DNS providers for ACME gets their names,
+// not their API keys. Super admins see everything; "super" means super admins only.
+var sensitiveFields = map[protoreflect.FullName]string{
+	"pb.DNSProvider.apiParamsJSON":       "dns",
+	"pb.NodeGrant.password":              "node",
+	"pb.NodeGrant.privateKey":            "node",
+	"pb.NodeGrant.passphrase":            "node",
+	"pb.NodeLogin.params":                "node",
+	"pb.Node.secret":                     "node",
+	"pb.NodeCluster.secret":              "node",
+	"pb.ACMEProviderAccount.eabKey":      "server",
+	"pb.UserAccessKey.secret":            "user",
+	"pb.Login.paramsJSON":                "admin",
+	"pb.MessageMediaInstance.paramsJSON": "admin",
+	"pb.APINode.secret":                  "super",
+	"pb.DBNode.password":                 "super",
+}
+
+// CanSee reports whether the admin may read a response field.
+func (a *Admin) CanSee(field protoreflect.FullName) bool {
+	module, ok := sensitiveFields[field]
+	if !ok || a.IsSuper {
+		return true
+	}
+	return module != "super" && a.Allow(module)
 }
 
 // selfMethods act on the caller's own account. EdgeAdmin's profile pages pin their adminId to

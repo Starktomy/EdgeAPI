@@ -199,7 +199,7 @@ func (b *Bridge) Call(parent context.Context, admin *Admin, service, method stri
 	if err := b.conn().Invoke(ctx, "/"+string(sd.FullName())+"/"+string(md.Name()), in, out); err != nil {
 		return nil, err
 	}
-	return json.Marshal(encodeMessage(out))
+	return json.Marshal(encodeMessage(out, admin.CanSee))
 }
 
 // Admin returns the current module grants of an enabled admin, or nil if it no longer exists.

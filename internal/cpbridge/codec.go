@@ -25,29 +25,36 @@ func isJSONField(fd protoreflect.FieldDescriptor) bool {
 	return strings.HasSuffix(name, "JSON") || strings.HasSuffix(name, "JON")
 }
 
-func encodeMessage(m protoreflect.Message) map[string]any {
+// visible decides whether a field may be rendered; nil shows everything.
+type visible func(protoreflect.FullName) bool
+
+func encodeMessage(m protoreflect.Message, see visible) map[string]any {
 	fields := m.Descriptor().Fields()
 	out := make(map[string]any, fields.Len())
 	for i := 0; i < fields.Len(); i++ {
 		fd := fields.Get(i)
-		out[fd.JSONName()] = encodeField(m, fd)
+		if see != nil && !see(fd.FullName()) {
+			out[fd.JSONName()] = nil
+			continue
+		}
+		out[fd.JSONName()] = encodeField(m, fd, see)
 	}
 	return out
 }
 
-func encodeField(m protoreflect.Message, fd protoreflect.FieldDescriptor) any {
+func encodeField(m protoreflect.Message, fd protoreflect.FieldDescriptor, see visible) any {
 	switch {
 	case fd.IsList():
 		list := m.Get(fd).List()
 		arr := make([]any, list.Len())
 		for i := range arr {
-			arr[i] = encodeValue(fd, list.Get(i))
+			arr[i] = encodeValue(fd, list.Get(i), see)
 		}
 		return arr
 	case fd.IsMap():
 		obj := map[string]any{}
 		m.Get(fd).Map().Range(func(k protoreflect.MapKey, v protoreflect.Value) bool {
-			obj[k.String()] = encodeValue(fd.MapValue(), v)
+			obj[k.String()] = encodeValue(fd.MapValue(), v, see)
 			return true
 		})
 		return obj
@@ -56,13 +63,13 @@ func encodeField(m protoreflect.Message, fd protoreflect.FieldDescriptor) any {
 			return nil
 		}
 	}
-	return encodeValue(fd, m.Get(fd))
+	return encodeValue(fd, m.Get(fd), see)
 }
 
-func encodeValue(fd protoreflect.FieldDescriptor, v protoreflect.Value) any {
+func encodeValue(fd protoreflect.FieldDescriptor, v protoreflect.Value, see visible) any {
 	switch fd.Kind() {
 	case protoreflect.MessageKind, protoreflect.GroupKind:
-		return encodeMessage(v.Message())
+		return encodeMessage(v.Message(), see)
 	case protoreflect.BytesKind:
 		b := v.Bytes()
 		if !isJSONField(fd) {

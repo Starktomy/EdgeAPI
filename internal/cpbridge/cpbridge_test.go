@@ -2,6 +2,7 @@ package cpbridge
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,7 +31,7 @@ func TestEncodeRendersConsoleJSON(t *testing.T) {
 	resp := &pb.FindEnabledServerResponse{Server: &pb.Server{
 		Id: 1 << 40, Name: "site", ServerNamesJSON: []byte(`[{"name":"a.example"}]`), IncludeNodes: []byte{0xff},
 	}}
-	raw, err := json.Marshal(encodeMessage(resp.ProtoReflect()))
+	raw, err := json.Marshal(encodeMessage(resp.ProtoReflect(), nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,5 +111,25 @@ func TestSecurityTOTP(t *testing.T) {
 	}
 	if b.verifyTOTP(2, secret, "000000", now) || b.verifyTOTP(2, "short", "287082", now) {
 		t.Fatal("bad code or secret accepted")
+	}
+}
+
+func TestSecurityConsoleRedactsCredentials(t *testing.T) {
+	resp := &pb.FindAllEnabledDNSProvidersResponse{DnsProviders: []*pb.DNSProvider{{Id: 1, Name: "dns", ApiParamsJSON: []byte(`{"accessKeySecret":"s3cret"}`)}}}
+	render := func(a *Admin) string {
+		raw, err := json.Marshal(encodeMessage(resp.ProtoReflect(), a.CanSee))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	if out := render(&Admin{ID: 2, Modules: []string{"server"}}); strings.Contains(out, "s3cret") || !strings.Contains(out, `"name":"dns"`) {
+		t.Fatalf("server-module admin saw DNS credentials: %s", out)
+	}
+	if out := render(&Admin{ID: 3, Modules: []string{"dns"}}); !strings.Contains(out, "s3cret") {
+		t.Fatalf("dns-module admin lost DNS credentials: %s", out)
+	}
+	if (&Admin{ID: 4, Modules: []string{"setting", "node"}}).CanSee("pb.DBNode.password") {
+		t.Fatal("non-super admin may read database passwords")
 	}
 }
