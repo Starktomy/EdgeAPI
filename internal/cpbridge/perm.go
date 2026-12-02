@@ -98,6 +98,15 @@ func AllowArgs(a *Admin, key string, req protoreflect.Message) bool {
 	return true
 }
 
+// extraGrants are methods the console uses that EdgeAdmin reached another way, granted to the
+// module whose existing grants already allow the same effect. Keep each one justified here
+// rather than editing the generated table.
+var extraGrants = map[string][]string{
+	// EdgeAdmin removed one address by disabling all of a node's addresses and recreating the
+	// rest (DisableAllNodeIPAddressesWithNodeId, granted to "node").
+	"NodeIPAddressService/DisableNodeIPAddress": {"node"},
+}
+
 // selfMethods act on the caller's own account. EdgeAdmin's profile pages pin their adminId to
 // the session; the bridge does the same for every non-super caller, so a profile edit can never
 // reach another account (such as a super admin's password).
@@ -137,7 +146,7 @@ func Authorize(a *Admin, key string) Decision {
 	if strings.HasPrefix(key, "AdminService/") && key != "AdminService/CheckAdminUsername" && key != "AdminService/CountAllEnabledAdmins" {
 		return Deny
 	}
-	for _, m := range methodModules[key] {
+	for _, m := range append(methodModules[key], extraGrants[key]...) {
 		if a.Allow(m) {
 			return AllowAsIs
 		}

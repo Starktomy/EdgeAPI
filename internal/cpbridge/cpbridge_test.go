@@ -86,6 +86,8 @@ func TestSecurityConsoleAuthorization(t *testing.T) {
 		{&Admin{ID: 8, Modules: []string{"admin"}}, "AdminService/UpdateAdmin", Deny},
 		{server, "APITokenService/FindAllEnabledAPITokens", Deny}, // never exposed by EdgeAdmin
 		{server, "No/Such", Deny},
+		{&Admin{ID: 5, Modules: []string{"node"}}, "NodeIPAddressService/DisableNodeIPAddress", AllowAsIs},
+		{server, "NodeIPAddressService/DisableNodeIPAddress", Deny},
 		{nil, "ServerService/ListEnabledServersMatch", Deny},
 		{&Admin{ID: 1, IsSuper: true}, "AdminService/CreateAdmin", AllowAsIs},
 	}
