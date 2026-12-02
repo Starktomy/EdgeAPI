@@ -102,7 +102,7 @@ func (g *Gateway) Handler() http.Handler {
 	if g.ai == nil {
 		g.ai = aiops.NewRegistry(storeSource{g.Store})
 	}
-	return g.secure(mux)
+	return g.adminSecurity(g.secure(mux))
 }
 
 // secure adds security headers, an origin check and CSRF enforcement for mutations.
