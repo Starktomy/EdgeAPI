@@ -101,6 +101,10 @@ var schema = []string{
 	`CREATE TABLE IF NOT EXISTS bgp_audit (
 		id BIGINT AUTO_INCREMENT PRIMARY KEY, actor VARCHAR(64) NOT NULL, action VARCHAR(64) NOT NULL,
 		object VARCHAR(191) NOT NULL DEFAULT '', detail LONGTEXT NOT NULL, created BIGINT NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS bgp_observation_samples (
+		node VARCHAR(64) NOT NULL, ts BIGINT NOT NULL, bird_ok TINYINT NOT NULL, cpu DOUBLE NOT NULL, load1 DOUBLE NOT NULL,
+		mem_available BIGINT NOT NULL, fib BIGINT NOT NULL, bgp_established INT NOT NULL, bgp_expected INT NOT NULL,
+		rx_bps DOUBLE NOT NULL, tx_bps DOUBLE NOT NULL, PRIMARY KEY (node, ts))`,
 	`CREATE TABLE IF NOT EXISTS bgp_enroll_tokens (
 		token_hash CHAR(64) PRIMARY KEY, node VARCHAR(64) NOT NULL, expires BIGINT NOT NULL, used TINYINT NOT NULL DEFAULT 0)`,
 	`CREATE TABLE IF NOT EXISTS bgp_agents (
@@ -108,11 +112,29 @@ var schema = []string{
 		mgmt_wg_pubkey VARCHAR(128) NOT NULL DEFAULT '', enrolled_at BIGINT NOT NULL, last_seen BIGINT NOT NULL DEFAULT 0)`,
 }
 
-// Migrate creates every table if absent.
+// columns added after a table first shipped; Migrate adds any that are missing.
+var columns = []struct{ table, column, ddl string }{
+	// "ai" for change-sets drafted by the AI assistant on an operator's behalf.
+	{"bgp_change_sets", "origin", "ALTER TABLE bgp_change_sets ADD COLUMN origin VARCHAR(16) NOT NULL DEFAULT ''"},
+}
+
+// Migrate creates every table and column if absent.
 func (s *Store) Migrate() error {
 	for _, stmt := range schema {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("migrate: %w", err)
+		}
+	}
+	for _, c := range columns {
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=?`,
+			c.table, c.column).Scan(&n); err != nil {
+			return fmt.Errorf("migrate: %w", err)
+		}
+		if n == 0 {
+			if _, err := s.db.Exec(c.ddl); err != nil {
+				return fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)
+			}
 		}
 	}
 	return nil
@@ -373,11 +395,31 @@ func (s *Store) ListJobs(limit int) ([]Job, error) {
 
 // CreateChangeSet stores a new draft change-set and returns its id.
 func (s *Store) CreateChangeSet(action, target string, payload []byte, actor int64, baseRevision string) (string, error) {
+	return s.CreateChangeSetFrom(action, target, payload, actor, baseRevision, "")
+}
+
+// CreateChangeSetFrom records where a draft came from ("" for the console, "ai" for the assistant).
+func (s *Store) CreateChangeSetFrom(action, target string, payload []byte, actor int64, baseRevision, origin string) (string, error) {
 	id := token(16)
 	n := now()
-	_, err := s.db.Exec(`INSERT INTO bgp_change_sets(id,action,target,payload,actor,base_revision,status,plan,created,updated)
-		VALUES(?,?,?,?,?,?,?,?,?,?)`, id, action, target, payload, actor, baseRevision, "draft", nil, n, n)
+	_, err := s.db.Exec(`INSERT INTO bgp_change_sets(id,action,target,payload,actor,base_revision,status,plan,created,updated,origin)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, action, target, payload, actor, baseRevision, "draft", nil, n, n, origin)
 	return id, err
+}
+
+// ErrChangeSetClosed means the change-set is no longer a draft or plan (discarded or executed).
+var ErrChangeSetClosed = errors.New("change-set is closed")
+
+// DiscardChangeSet closes a draft or planned change-set; anything else is left alone.
+func (s *Store) DiscardChangeSet(id string) error {
+	res, err := s.db.Exec(`UPDATE bgp_change_sets SET status='discarded',updated=? WHERE id=? AND status IN ('draft','planned')`, now(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrChangeSetClosed
+	}
+	return nil
 }
 
 // ChangeSet is a stored change-set row.
@@ -412,8 +454,14 @@ func (s *Store) GetChangeSet(id string) (*ChangeSet, error) {
 
 // SavePlan records a computed plan and advances the change-set to "planned".
 func (s *Store) SavePlan(id string, plan json.RawMessage) error {
-	_, err := s.db.Exec(`UPDATE bgp_change_sets SET status='planned',plan=?,updated=? WHERE id=?`, []byte(plan), now(), id)
-	return err
+	res, err := s.db.Exec(`UPDATE bgp_change_sets SET status='planned',plan=?,updated=? WHERE id=? AND status IN ('draft','planned')`, []byte(plan), now(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrChangeSetClosed
+	}
+	return nil
 }
 
 // Audit appends an audit record.

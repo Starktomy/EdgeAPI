@@ -8,8 +8,10 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -78,22 +80,37 @@ func (s storeSource) Observations() (map[string]json.RawMessage, error) {
 	return s.g.observationsWithCDN(links, cdn), nil
 }
 
-// observationsWithCDN overlays cdn_healthy on stored observations for linked routers; an
-// unreachable CDN node counts as unhealthy, a node with no link keeps what its agent reported.
+// observationsWithCDN returns stored observations as the console and diagnosis see them:
+// reports older than staleAfter are marked stale and unreachable, and linked routers carry
+// their CDN node's live health (an unreachable CDN node counts as unhealthy).
 func (g *Gateway) observationsWithCDN(links map[string]int64, cdn map[int64]*cpbridge.CDNNode) map[string]json.RawMessage {
 	obs, _ := g.Store.LoadObservations()
 	if obs == nil {
 		obs = map[string]json.RawMessage{}
 	}
-	for node, id := range links {
+	now := time.Now()
+	for node, raw := range obs {
 		m := map[string]any{}
-		if raw, ok := obs[node]; ok {
-			_ = json.Unmarshal(raw, &m)
+		if json.Unmarshal(raw, &m) != nil {
+			continue
+		}
+		markStale(m, now)
+		if id, ok := links[node]; ok {
+			n := cdn[id]
+			m["cdn_healthy"] = n != nil && n.Healthy
+		}
+		if out, err := json.Marshal(m); err == nil {
+			obs[node] = out
+		}
+	}
+	for node, id := range links {
+		if _, ok := obs[node]; ok {
+			continue
 		}
 		n := cdn[id]
-		m["cdn_healthy"] = n != nil && n.Healthy
-		if raw, err := json.Marshal(m); err == nil {
-			obs[node] = raw
+		m := map[string]any{"stale": true, "management_reachable": false, "cdn_healthy": n != nil && n.Healthy}
+		if out, err := json.Marshal(m); err == nil {
+			obs[node] = out
 		}
 	}
 	return obs
@@ -112,6 +129,7 @@ type ObservationDTO struct {
 	BGPEstablished           int      `json:"bgp_established"`
 	BGPExpected              int      `json:"bgp_expected"`
 	CDNHealthy               *bool    `json:"cdn_healthy"`
+	Demo                     bool     `json:"demo,omitempty"`
 	ReceivedAt               float64  `json:"received_at"`
 	SourceSnapshotAgeSeconds float64  `json:"source_snapshot_age_seconds"`
 }
@@ -135,10 +153,12 @@ func (g *Gateway) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/password", g.passwordChange)
 	mux.HandleFunc("GET /api/v1/state", g.state)
 	mux.HandleFunc("GET /api/v1/change-sets", g.listChangeSets)
+	mux.HandleFunc("POST /api/v1/change-sets/{id}/discard", g.discardChangeSet)
 	mux.HandleFunc("GET /api/v1/change-sets/{id}", g.getChangeSet)
 	mux.HandleFunc("GET /api/v1/bgp/audit", g.listAudit)
 	mux.HandleFunc("GET /api/v1/agents", g.listAgents)
 	mux.HandleFunc("PUT /api/v1/bgp/links/{node}", g.setNodeLink)
+	mux.HandleFunc("GET /api/v1/bgp/nodes/{node}/series", g.nodeSeries)
 	mux.HandleFunc("POST /api/v1/change-sets", g.createChangeSet)
 	mux.HandleFunc("POST /api/v1/change-sets/{id}/plan", g.planChangeSet)
 	mux.HandleFunc("POST /api/v1/change-sets/{id}/apply", g.applyChangeSet)
@@ -397,87 +417,77 @@ func (g *Gateway) state(w http.ResponseWriter, r *http.Request) {
 
 // --- change-sets ------------------------------------------------------------
 
-func (g *Gateway) createChangeSet(w http.ResponseWriter, r *http.Request) {
-	su := g.requireOperator(w, r)
-	if su == nil {
-		return
-	}
-	var body struct {
-		Action       string          `json:"action"`
-		Target       string          `json:"target"`
-		Payload      json.RawMessage `json:"payload"`
-		BaseRevision string          `json:"base_revision"`
-	}
-	if json.NewDecoder(r.Body).Decode(&body) != nil {
-		writeErr(w, http.StatusBadRequest, "请求格式错误")
-		return
-	}
-	// Only admins may create high-risk changes; link/drain/restore are operator-safe.
-	if su.Role != "admin" && body.Action != "edit_link" && body.Action != "drain_node" && body.Action != "restore_node" {
-		writeErr(w, http.StatusForbidden, "此变更需要管理员权限")
-		return
+// changeErr carries the HTTP status and message of a rejected change-set operation, so the
+// console handlers and the AI proposal tool share one code path.
+type changeErr struct {
+	status int
+	msg    string
+}
+
+func (e *changeErr) Error() string { return e.msg }
+
+// operatorActions are the changes an operator (not only an admin) may create.
+var operatorActions = map[string]bool{"edit_link": true, "drain_node": true, "restore_node": true}
+
+// newChangeSet validates and records a draft change-set for su.
+func (g *Gateway) newChangeSet(su *store.SessionUser, action, target string, payload json.RawMessage, baseRevision, origin string) (string, *changeErr) {
+	if su.Role != "admin" && !operatorActions[action] {
+		return "", &changeErr{http.StatusForbidden, "此变更需要管理员权限"}
 	}
 	inv, rev, err := g.Store.LoadInventory()
 	if err != nil || inv == nil {
-		writeErr(w, http.StatusServiceUnavailable, "清单不可用")
-		return
+		return "", &changeErr{http.StatusServiceUnavailable, "清单不可用"}
 	}
-	if body.BaseRevision != rev {
-		writeErr(w, http.StatusConflict, "配置版本已变化，请刷新后重试")
-		return
+	if baseRevision != rev {
+		return "", &changeErr{http.StatusConflict, "配置版本已变化，请刷新后重试"}
 	}
 	// Validate the change produces a legal inventory before accepting it.
-	if _, err := bgp.Change(inv, body.Action, body.Target, body.Payload); err != nil {
-		writeErr(w, http.StatusUnprocessableEntity, err.Error())
-		return
+	if _, err := bgp.Change(inv, action, target, payload); err != nil {
+		return "", &changeErr{http.StatusUnprocessableEntity, err.Error()}
 	}
-	id, err := g.Store.CreateChangeSet(body.Action, body.Target, body.Payload, su.ID, body.BaseRevision)
+	id, err := g.Store.CreateChangeSetFrom(action, target, payload, su.ID, baseRevision, origin)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "变更创建失败")
-		return
+		return "", &changeErr{http.StatusInternalServerError, "变更创建失败"}
 	}
-	g.Store.Audit(su.Username, "change_created", id, map[string]string{"action": body.Action, "target": body.Target})
-	writeJSON(w, http.StatusCreated, map[string]string{"id": id, "status": "draft"})
+	detail := map[string]string{"action": action, "target": target}
+	if origin != "" {
+		detail["origin"] = origin
+	}
+	g.Store.Audit(su.Username, "change_created", id, detail)
+	return id, nil
 }
 
-func (g *Gateway) planChangeSet(w http.ResponseWriter, r *http.Request) {
-	su := g.requireOperator(w, r)
-	if su == nil {
-		return
-	}
-	cs, err := g.Store.GetChangeSet(r.PathValue("id"))
+// planChange runs the safety gates for a change-set and stores the plan.
+func (g *Gateway) planChange(su *store.SessionUser, id string) (map[string]any, *changeErr) {
+	cs, err := g.Store.GetChangeSet(id)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "变更不存在")
-		return
+		return nil, &changeErr{http.StatusNotFound, "变更不存在"}
+	}
+	if cs.Status != "draft" && cs.Status != "planned" {
+		return nil, &changeErr{http.StatusConflict, "变更已关闭"}
 	}
 	before, rev, err := g.Store.LoadInventory()
 	if err != nil || before == nil {
-		writeErr(w, http.StatusServiceUnavailable, "清单不可用")
-		return
+		return nil, &changeErr{http.StatusServiceUnavailable, "清单不可用"}
 	}
 	if cs.BaseRevision != rev {
-		writeErr(w, http.StatusConflict, "清单已变化，请重新创建计划")
-		return
+		return nil, &changeErr{http.StatusConflict, "清单已变化，请重新创建计划"}
 	}
 	after, err := bgp.Change(before, cs.Action, cs.Target, cs.Payload)
 	if err != nil {
-		writeErr(w, http.StatusUnprocessableEntity, err.Error())
-		return
+		return nil, &changeErr{http.StatusUnprocessableEntity, err.Error()}
 	}
 	if err := bgp.RequireSafeTransportChange(before, after, cs.Action); err != nil {
-		writeErr(w, http.StatusUnprocessableEntity, err.Error())
-		return
+		return nil, &changeErr{http.StatusUnprocessableEntity, err.Error()}
 	}
 	affected := bgp.Affected(before, after, cs.Action, cs.Target, cs.Payload)
 	obs := g.observations()
 	warnings, err := bgp.Preflight(before, filterActive(before, affected), obs)
 	if err != nil {
-		writeErr(w, http.StatusUnprocessableEntity, err.Error())
-		return
+		return nil, &changeErr{http.StatusUnprocessableEntity, err.Error()}
 	}
 	if err := bgp.FullTableMemoryGuard(before, after, affected, obs); err != nil {
-		writeErr(w, http.StatusUnprocessableEntity, err.Error())
-		return
+		return nil, &changeErr{http.StatusUnprocessableEntity, err.Error()}
 	}
 	plan := map[string]any{
 		"affected":        affected,
@@ -489,11 +499,76 @@ func (g *Gateway) planChangeSet(w http.ResponseWriter, r *http.Request) {
 	}
 	raw, _ := json.Marshal(plan)
 	if err := g.Store.SavePlan(cs.ID, raw); err != nil {
-		writeErr(w, http.StatusInternalServerError, "计划保存失败")
-		return
+		if errors.Is(err, store.ErrChangeSetClosed) {
+			return nil, &changeErr{http.StatusConflict, "变更已关闭"}
+		}
+		return nil, &changeErr{http.StatusInternalServerError, "计划保存失败"}
 	}
 	g.Store.Audit(su.Username, "change_planned", cs.ID, nil)
+	return plan, nil
+}
+
+func (g *Gateway) createChangeSet(w http.ResponseWriter, r *http.Request) {
+	su := g.requireOperator(w, r)
+	if su == nil {
+		return
+	}
+	var body struct {
+		Action       string          `json:"action"`
+		Target       string          `json:"target"`
+		Payload      json.RawMessage `json:"payload"`
+		BaseRevision string          `json:"base_revision"`
+	}
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body) != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	id, cerr := g.newChangeSet(su, body.Action, body.Target, body.Payload, body.BaseRevision, "")
+	if cerr != nil {
+		writeErr(w, cerr.status, cerr.msg)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{"id": id, "status": "draft"})
+}
+
+func (g *Gateway) planChangeSet(w http.ResponseWriter, r *http.Request) {
+	su := g.requireOperator(w, r)
+	if su == nil {
+		return
+	}
+	plan, cerr := g.planChange(su, r.PathValue("id"))
+	if cerr != nil {
+		writeErr(w, cerr.status, cerr.msg)
+		return
+	}
 	writeJSON(w, http.StatusOK, plan)
+}
+
+// discardChangeSet closes a draft or planned change-set. Its creator or an admin may do so.
+func (g *Gateway) discardChangeSet(w http.ResponseWriter, r *http.Request) {
+	su := g.requireOperator(w, r)
+	if su == nil {
+		return
+	}
+	cs, err := g.Store.GetChangeSet(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "变更不存在")
+		return
+	}
+	if su.Role != "admin" && cs.Actor != su.ID {
+		writeErr(w, http.StatusForbidden, "只能放弃自己创建的变更")
+		return
+	}
+	if err := g.Store.DiscardChangeSet(cs.ID); err != nil {
+		if errors.Is(err, store.ErrChangeSetClosed) {
+			writeErr(w, http.StatusConflict, "变更已关闭")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "操作失败")
+		return
+	}
+	g.Store.Audit(su.Username, "change_discarded", cs.ID, nil)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (g *Gateway) applyChangeSet(w http.ResponseWriter, r *http.Request) {
@@ -549,6 +624,11 @@ func (g *Gateway) agentEnroll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
+	if !isWireGuardKey(body.WireguardPublicKey) || !isWireGuardKey(body.ManagementWireguardPublicKey) ||
+		body.WireguardPublicKey == body.ManagementWireguardPublicKey {
+		writeErr(w, http.StatusBadRequest, "WireGuard 公钥格式错误")
+		return
+	}
 	secret, err := g.Store.EnrollAgent(body.Token, body.Node, body.WireguardPublicKey, body.ManagementWireguardPublicKey)
 	if err != nil {
 		writeErr(w, http.StatusUnauthorized, "接入令牌无效或已使用")
@@ -570,13 +650,19 @@ func (g *Gateway) agentObservation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusRequestEntityTooLarge, "上报内容过大")
 		return
 	}
-	if !json.Valid(raw) {
-		writeErr(w, http.StatusBadRequest, "上报内容不是合法 JSON")
+	now := time.Now()
+	m, err := normalizeObservation(raw, now)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "上报内容不是合法 JSON 对象")
 		return
 	}
-	if err := g.Store.SaveObservation(node, json.RawMessage(raw)); err != nil {
+	stamped, _ := json.Marshal(m)
+	if err := g.Store.SaveObservation(node, stamped); err != nil {
 		writeErr(w, http.StatusInternalServerError, "观测保存失败")
 		return
+	}
+	if err := g.Store.AppendSample(node, now, sampleOf(m)); err != nil {
+		log.Printf("bgp: sample for %s not recorded: %v", node, err)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -622,6 +708,7 @@ func (g *Gateway) observations() bgp.Observations {
 			ReceivedAt:               dto.ReceivedAt,
 			BirdOK:                   dto.BirdOK,
 			MemAvailableBytes:        dto.MemAvailableBytes,
+			Demo:                     dto.Demo,
 		}
 	}
 	return out

@@ -24,7 +24,7 @@ func testStore(t *testing.T) *Store {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	for _, table := range []string{"bgp_inventory", "bgp_users", "bgp_sessions", "bgp_change_sets", "bgp_jobs", "bgp_observations", "bgp_audit", "cp_admin_sessions", "bgp_node_links"} {
+	for _, table := range []string{"bgp_inventory", "bgp_users", "bgp_sessions", "bgp_change_sets", "bgp_jobs", "bgp_observations", "bgp_audit", "cp_admin_sessions", "bgp_node_links", "bgp_observation_samples"} {
 		if _, err := raw.Exec("DROP TABLE IF EXISTS " + table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
 		}
@@ -187,5 +187,67 @@ func TestStore_ConsoleListings(t *testing.T) {
 	audit, err := st.ListAudit(10)
 	if err != nil || len(audit) == 0 || audit[0].Object != id {
 		t.Fatalf("audit = %+v, %v", audit, err)
+	}
+}
+
+func TestStore_Samples(t *testing.T) {
+	st := testStore(t)
+	base := time.Unix(1_800_000_000-1_800_000_000%3600, 0)
+	for i := 0; i < 10; i++ {
+		at := base.Add(time.Duration(i) * time.Minute)
+		if err := st.AppendSample("node-a", at, Sample{BirdOK: i != 3, CPU: float64(i), MemAvailable: int64(100 + i), BGPEstablished: 5 - i%2, BGPExpected: 5}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A second report in the same minute replaces the first.
+	if err := st.AppendSample("node-a", base.Add(30*time.Second), Sample{BirdOK: true, CPU: 50, MemAvailable: 90, BGPEstablished: 5, BGPExpected: 5}); err != nil {
+		t.Fatal(err)
+	}
+	pts, err := st.Series("node-a", base, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pts) != 2 {
+		t.Fatalf("buckets = %d", len(pts))
+	}
+	if pts[0].T != base.Unix() || pts[0].MemAvailable != 90 || pts[0].BGPEstablished != 4 || pts[0].BirdOK != 0.8 {
+		t.Fatalf("first bucket = %+v", pts[0])
+	}
+	if want := (50.0 + 1 + 2 + 3 + 4) / 5; pts[0].CPU != want {
+		t.Fatalf("cpu = %v, want %v", pts[0].CPU, want)
+	}
+	if other, _ := st.Series("node-b", base, time.Minute); len(other) != 0 {
+		t.Fatalf("other node = %v", other)
+	}
+}
+
+func TestStore_ChangeSetLifecycle(t *testing.T) {
+	st := testStore(t)
+	id, err := st.CreateChangeSetFrom("drain_node", "node-a", []byte(`{}`), -1, "rev", "ai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SavePlan(id, []byte(`{"affected":["node-a"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	sets, err := st.ListChangeSets(10)
+	if err != nil || len(sets) == 0 || sets[0].Origin != "ai" || sets[0].Status != "planned" {
+		t.Fatalf("list = %+v, %v", sets, err)
+	}
+	if err := st.DiscardChangeSet(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DiscardChangeSet(id); err != ErrChangeSetClosed {
+		t.Fatalf("second discard = %v", err)
+	}
+	if err := st.SavePlan(id, []byte(`{}`)); err != ErrChangeSetClosed {
+		t.Fatalf("plan after discard = %v", err)
+	}
+	if cs, _ := st.GetChangeSet(id); cs.Status != "discarded" {
+		t.Fatalf("status = %s", cs.Status)
+	}
+	// Migrate is idempotent once the added columns exist.
+	if err := st.Migrate(); err != nil {
+		t.Fatal(err)
 	}
 }

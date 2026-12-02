@@ -12,6 +12,8 @@
 //	                  are served under /api/v1/rpc; the local BGP accounts are not used.
 //	EDGE_CP_IGNORE_SECURITY_CONFIG=1  skip the admin security settings (allowed IPs and
 //	                  domains) after a lock-out; unset it once the settings are fixed.
+//	EDGE_CP_DEV_SEED=1 write sample observations for a development database that has no
+//	                  reporting agents (never in production: they would read as healthy)
 //	EDGE_CP_AI_BASE_URL  OpenAI-compatible API base, e.g. https://api.openai.com/v1 or
 //	                  http://127.0.0.1:11434/v1 (optional; enables the AI assistant)
 //	EDGE_CP_AI_MODEL  model name at that endpoint (required with the base URL)
@@ -83,7 +85,9 @@ func main() {
 	if err := st.SeedInventoryIfEmpty(bgp.SeedInventory()); err != nil {
 		log.Fatalf("seed inventory: %v", err)
 	}
-	seedObservations(st)
+	if os.Getenv("EDGE_CP_DEV_SEED") == "1" {
+		seedObservations(st)
+	}
 
 	ai, err := aiops.ChatConfigFromEnv()
 	if err != nil {

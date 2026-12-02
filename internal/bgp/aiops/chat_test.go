@@ -105,3 +105,53 @@ func TestAsk_ErrorsAndConfig(t *testing.T) {
 		t.Fatalf("cfg = %+v %v", cfg, err)
 	}
 }
+
+func TestAsk_ActionTool(t *testing.T) {
+	reg := NewRegistry(fakeSource{inv: bgp.SeedInventory()})
+	var calls int
+	var advertised []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var req struct {
+			Tools []struct {
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			} `json:"tools"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if calls == 1 {
+			for _, tl := range req.Tools {
+				advertised = append(advertised, tl.Function.Name)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if calls == 1 {
+			_, _ = io.WriteString(w, `{"id":"c","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"t1","type":"function","function":{"name":"propose_change","arguments":"{\"action\":\"drain_node\",\"target\":\"n1\",\"reason\":\"r\"}"}}]}}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"c","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"已生成变更。"}}]}`)
+	}))
+	defer srv.Close()
+	var got string
+	tool := NewActionTool("propose_change", "d", json.RawMessage(`{"type":"object"}`), func(args json.RawMessage) (any, error) {
+		got = string(args)
+		return map[string]string{"change_set_id": "cs1"}, nil
+	})
+	ans, err := reg.Ask(context.Background(), &ChatConfig{BaseURL: srv.URL, Model: "m"}, "drain n1", tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, `"drain_node"`) || len(ans.Steps) != 1 || ans.Steps[0].Output == nil {
+		t.Fatalf("got=%s steps=%+v", got, ans.Steps)
+	}
+	if !strings.Contains(strings.Join(advertised, ","), "propose_change") {
+		t.Fatalf("action tool not advertised: %v", advertised)
+	}
+	// Without the action tool the model cannot reach it, even by name.
+	calls = 0
+	ans, err = reg.Ask(context.Background(), &ChatConfig{BaseURL: srv.URL, Model: "m"}, "drain n1")
+	if err != nil || ans.Steps[0].Error == "" || ans.Steps[0].Output != nil {
+		t.Fatalf("unoffered tool ran: %+v %v", ans, err)
+	}
+}

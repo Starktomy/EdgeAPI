@@ -60,6 +60,9 @@ type Step struct {
 	Tool  string          `json:"tool"`
 	Args  json.RawMessage `json:"args"`
 	Error string          `json:"error,omitempty"`
+	// Output is returned for action tools only (e.g. the drafted change-set), so the console
+	// can link to what the model did; read-only results stay server-side.
+	Output any `json:"output,omitempty"`
 }
 
 // Answer is the model's reply plus the tool calls that produced it.
@@ -71,7 +74,9 @@ type Answer struct {
 
 const systemPrompt = `你是这套 BGP 骨干网与 CDN 边缘节点的运维助手。只用提供的工具获取事实，不要编造节点、链路或数值；` +
 	`工具没有给出的信息就直说不知道。你只有只读权限：如果需要改动，说明应当提交什么变更（动作、目标、理由），由运维人员在控制台里走变更流程。` +
-	`回答使用用户提问的语言，先给结论，再列依据（引用节点名和观测值），简洁、可执行。`
+	`回答使用用户提问的语言，先给结论，再列依据（引用节点名和观测值），简洁、可执行。` +
+	`如果提供了 propose_change 工具：只有在用户要求改动、或确有必要修复时才调用；它只生成变更和计划，不会执行，` +
+	`调用后说明计划影响的节点和警告，并提醒用户在「变更记录」里审核后执行。`
 
 func (cfg *ChatConfig) client() openai.Client {
 	opts := []option.RequestOption{option.WithBaseURL(cfg.BaseURL + "/"), option.WithMaxRetries(2), option.WithRequestTimeout(120 * time.Second)}
@@ -83,8 +88,9 @@ func (cfg *ChatConfig) client() openai.Client {
 	return openai.NewClient(opts...)
 }
 
-// Ask answers an operator's question by letting the model call read-only tools.
-func (r *Registry) Ask(ctx context.Context, cfg *ChatConfig, question string) (*Answer, error) {
+// Ask answers an operator's question by letting the model call the read-only tools plus any
+// action tools the caller passes for this request.
+func (r *Registry) Ask(ctx context.Context, cfg *ChatConfig, question string, actions ...*Tool) (*Answer, error) {
 	if cfg == nil {
 		return nil, ErrNotConfigured
 	}
@@ -93,8 +99,13 @@ func (r *Registry) Ask(ctx context.Context, cfg *ChatConfig, question string) (*
 		return nil, fmt.Errorf("问题为空或过长")
 	}
 	var tools []openai.ChatCompletionToolUnionParam
-	for _, t := range r.Schemas() {
-		if !t.ReadOnly {
+	byName := map[string]*Tool{}
+	for _, t := range actions {
+		byName[t.Name] = t
+	}
+	advertised := append(r.Schemas(), derefTools(actions)...)
+	for _, t := range advertised {
+		if !t.ReadOnly && byName[t.Name] == nil {
 			continue
 		}
 		var params shared.FunctionParameters
@@ -152,11 +163,22 @@ func (r *Registry) Ask(ctx context.Context, cfg *ChatConfig, question string) (*
 				step.Args, step.Error = json.RawMessage("null"), "参数不是合法 JSON"
 				content = `{"error":"arguments are not valid JSON"}`
 			default:
-				if out, err := r.Invoke(name, json.RawMessage(rawArgs)); err != nil {
+				var out any
+				var err error
+				action := byName[name]
+				if action != nil {
+					out, err = action.invoke(json.RawMessage(rawArgs))
+				} else {
+					out, err = r.Invoke(name, json.RawMessage(rawArgs))
+				}
+				if err != nil {
 					step.Error = err.Error()
 					content = mustJSON(map[string]string{"error": err.Error()})
 				} else {
 					content = redactedJSON(out)
+					if action != nil {
+						step.Output = out
+					}
 				}
 			}
 			ans.Steps = append(ans.Steps, step)
@@ -164,6 +186,14 @@ func (r *Registry) Ask(ctx context.Context, cfg *ChatConfig, question string) (*
 		}
 	}
 	return nil, fmt.Errorf("模型在 %d 轮工具调用内没有给出回答", maxRounds)
+}
+
+func derefTools(ts []*Tool) []Tool {
+	out := make([]Tool, 0, len(ts))
+	for _, t := range ts {
+		out = append(out, *t)
+	}
+	return out
 }
 
 // modelError turns SDK errors into messages safe to show an operator (never the request).

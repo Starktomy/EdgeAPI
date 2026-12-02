@@ -104,6 +104,14 @@ func TestPreflight(t *testing.T) {
 		t.Fatal("below hard memory floor should fail")
 	}
 
+	// Demo data from the agent says nothing about the router → failure.
+	demo := fresh(500 * 1024 * 1024)
+	demo.Demo = true
+	obs.Nodes["node-fremont"] = demo
+	if _, err := Preflight(inv, []string{"node-fremont"}, obs); err == nil {
+		t.Fatal("demo observation should fail")
+	}
+
 	// Stale observation → failure.
 	stale := fresh(500 * 1024 * 1024)
 	stale.ReceivedAt = now - 100

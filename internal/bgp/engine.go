@@ -19,6 +19,9 @@ type NodeObservation struct {
 	ReceivedAt               float64
 	BirdOK                   bool
 	MemAvailableBytes        int64
+	// Demo marks an agent reporting its built-in BIRD sample (edge-router --demo): it says
+	// nothing about the router, so the preflight treats BIRD as unverifiable.
+	Demo bool
 }
 
 // Observations is a snapshot of all nodes plus the clock it was taken against.
@@ -181,7 +184,7 @@ func Preflight(inv *Inventory, affected []string, obs Observations) ([]string, e
 		if !ok || !node.ManagementReachable || !(age >= 0 && age < 30) {
 			return nil, fmt.Errorf("Fresh independent management observations are required: %s", name)
 		}
-		if !node.BirdOK {
+		if !node.BirdOK || node.Demo {
 			return nil, fmt.Errorf("BIRD state cannot be verified: %s", name)
 		}
 		if node.MemAvailableBytes < memHardFloorBytes {

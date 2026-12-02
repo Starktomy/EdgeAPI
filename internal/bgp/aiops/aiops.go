@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/TeaOSLab/EdgeAPI/internal/bgp"
 )
@@ -58,6 +59,9 @@ type nodeObs struct {
 	BGPEstablished      int   `json:"bgp_established"`
 	BGPExpected         int   `json:"bgp_expected"`
 	CDNHealthy          *bool `json:"cdn_healthy"`
+	Stale               bool  `json:"stale"`
+	AgeSeconds          int64 `json:"age_seconds"`
+	Demo                bool  `json:"demo"`
 }
 
 // Finding is one diagnosis result.
@@ -154,6 +158,12 @@ func NewRegistry(src Source) *Registry {
 	return r
 }
 
+// NewActionTool builds a tool that is not read-only. It is never registered: the gateway passes
+// it to Ask for one request, after checking that the asking user may take that action.
+func NewActionTool(name, description string, schema json.RawMessage, invoke func(json.RawMessage) (any, error)) *Tool {
+	return &Tool{Name: name, Description: description, InputSchema: schema, invoke: invoke}
+}
+
 func (r *Registry) add(t *Tool) {
 	r.tools[t.Name] = t
 	r.order = append(r.order, t.Name)
@@ -203,9 +213,23 @@ func (r *Registry) Diagnose() ([]Finding, error) {
 		if json.Unmarshal(data, &o) != nil {
 			continue
 		}
+		if o.Stale {
+			msg := "no report from the router agent (agent stopped or management path down)"
+			if o.AgeSeconds > 0 {
+				msg = fmt.Sprintf("no report from the router agent for %s (agent stopped or management path down)", time.Duration(o.AgeSeconds)*time.Second)
+			}
+			findings = append(findings, Finding{node.Name, "critical", msg})
+			if o.CDNHealthy != nil && !*o.CDNHealthy {
+				findings = append(findings, Finding{node.Name, "warning", "co-located CDN service unhealthy (anycast health gate would withdraw)"})
+			}
+			continue
+		}
 		if !o.ManagementReachable {
 			findings = append(findings, Finding{node.Name, "critical", "management plane unreachable"})
 			continue
+		}
+		if o.Demo {
+			findings = append(findings, Finding{node.Name, "warning", "agent is reporting demo data, not the router's real BIRD state"})
 		}
 		if !o.BirdOK {
 			findings = append(findings, Finding{node.Name, "critical", "BIRD state not verifiable"})

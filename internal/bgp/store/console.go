@@ -16,6 +16,7 @@ type ChangeSetSummary struct {
 	Actor        int64           `json:"actor"`
 	BaseRevision string          `json:"base_revision"`
 	Status       string          `json:"status"`
+	Origin       string          `json:"origin"`
 	Plan         json.RawMessage `json:"plan"`
 	Created      int64           `json:"created"`
 	Updated      int64           `json:"updated"`
@@ -23,7 +24,7 @@ type ChangeSetSummary struct {
 
 // ListChangeSets returns the newest change-sets first.
 func (s *Store) ListChangeSets(limit int) ([]ChangeSetSummary, error) {
-	rows, err := s.db.Query(`SELECT id,action,target,actor,base_revision,status,plan,created,updated FROM bgp_change_sets ORDER BY created DESC LIMIT ?`, limit)
+	rows, err := s.db.Query(`SELECT id,action,target,actor,base_revision,status,origin,plan,created,updated FROM bgp_change_sets ORDER BY created DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -32,7 +33,7 @@ func (s *Store) ListChangeSets(limit int) ([]ChangeSetSummary, error) {
 	for rows.Next() {
 		var c ChangeSetSummary
 		var plan sql.NullString
-		if err := rows.Scan(&c.ID, &c.Action, &c.Target, &c.Actor, &c.BaseRevision, &c.Status, &plan, &c.Created, &c.Updated); err != nil {
+		if err := rows.Scan(&c.ID, &c.Action, &c.Target, &c.Actor, &c.BaseRevision, &c.Status, &c.Origin, &plan, &c.Created, &c.Updated); err != nil {
 			return nil, err
 		}
 		if plan.Valid && json.Valid([]byte(plan.String)) {
