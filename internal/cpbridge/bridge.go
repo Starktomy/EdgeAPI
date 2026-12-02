@@ -186,6 +186,9 @@ func (b *Bridge) Call(parent context.Context, admin *Admin, service, method stri
 	if err := decodeMessage(body, in); err != nil {
 		return nil, fmt.Errorf("invalid request: %w", err)
 	}
+	if !AllowArgs(admin, key, in) {
+		return nil, ErrForbidden
+	}
 	if decision == AllowAsSelf {
 		if fd := md.Input().Fields().ByName("adminId"); fd != nil {
 			in.Set(fd, protoreflect.ValueOfInt64(admin.ID))

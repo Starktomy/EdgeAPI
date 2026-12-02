@@ -8,6 +8,7 @@ import (
 
 	"github.com/TeaOSLab/EdgeCommon/pkg/rpc/pb"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 func TestDecodeEmbedsJSONFields(t *testing.T) {
@@ -131,5 +132,28 @@ func TestSecurityConsoleRedactsCredentials(t *testing.T) {
 	}
 	if (&Admin{ID: 4, Modules: []string{"setting", "node"}}).CanSee("pb.DBNode.password") {
 		t.Fatal("non-super admin may read database passwords")
+	}
+}
+
+func TestSecurityConsoleSysSettingCodes(t *testing.T) {
+	req := func(code string) protoreflect.Message {
+		return (&pb.UpdateSysSettingRequest{Code: code}).ProtoReflect()
+	}
+	server := &Admin{ID: 2, Modules: []string{"server"}}
+	setting := &Admin{ID: 3, Modules: []string{"setting"}}
+	if AllowArgs(server, "SysSettingService/UpdateSysSetting", req("adminSecurityConfig")) {
+		t.Fatal("server-module admin may rewrite the admin security config")
+	}
+	if !AllowArgs(server, "SysSettingService/UpdateSysSetting", req("accessLogQueue")) {
+		t.Fatal("server-module admin lost the access log queue setting")
+	}
+	if !AllowArgs(setting, "SysSettingService/UpdateSysSetting", req("adminSecurityConfig")) {
+		t.Fatal("setting-module admin lost the security config")
+	}
+	if AllowArgs(setting, "SysSettingService/UpdateSysSetting", req("ipListVersion")) {
+		t.Fatal("internal setting codes must stay super-admin only")
+	}
+	if !AllowArgs(server, "SysSettingService/ReadSysSetting", (&pb.ReadSysSettingRequest{Code: "adminUIConfig"}).ProtoReflect()) {
+		t.Fatal("branding must be readable by every admin")
 	}
 }

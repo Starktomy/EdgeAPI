@@ -57,6 +57,47 @@ func (a *Admin) CanSee(field protoreflect.FullName) bool {
 	return module != "super" && a.Allow(module)
 }
 
+// sysSettingModules narrows SysSettingService to the setting codes each module's pages used:
+// the method grant alone would let, say, a server-module admin rewrite the admin security
+// config. Codes not listed (internal counters, install flags) are super-admin only.
+var sysSettingModules = map[string][]string{
+	"accessLogQueue":      {"server", "setting"},
+	"adminUIConfig":       {"setting"},
+	"adminSecurityConfig": {"setting"},
+	"databaseConfig":      {"setting"},
+	"checkUpdates":        {"setting"},
+	"userRegisterConfig":  {"user", "setting"},
+	"userServerConfig":    {"user", "setting"},
+	"userUIConfig":        {"user", "setting"},
+	"nodeMonitor":         {"node", "setting"},
+	"clusterHealthCheck":  {"node", "setting"},
+}
+
+// AllowArgs applies argument-level rules after the method grant passed.
+func AllowArgs(a *Admin, key string, req protoreflect.Message) bool {
+	if a.IsSuper {
+		return true
+	}
+	switch key {
+	case "SysSettingService/ReadSysSetting", "SysSettingService/UpdateSysSetting":
+		fd := req.Descriptor().Fields().ByName("code")
+		if fd == nil {
+			return false
+		}
+		code := req.Get(fd).String()
+		if key == "SysSettingService/ReadSysSetting" && code == "adminUIConfig" {
+			return true // branding is shown to every signed-in admin
+		}
+		for _, m := range sysSettingModules[code] {
+			if a.Allow(m) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
 // selfMethods act on the caller's own account. EdgeAdmin's profile pages pin their adminId to
 // the session; the bridge does the same for every non-super caller, so a profile edit can never
 // reach another account (such as a super admin's password).
