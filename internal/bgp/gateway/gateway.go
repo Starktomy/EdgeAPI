@@ -6,6 +6,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -30,15 +31,20 @@ type Gateway struct {
 	// CDN, when set, makes EdgeAPI administrators the console's identity and serves the
 	// CDN services through /api/v1/rpc; see cdn.go.
 	CDN     *cpbridge.Bridge
+	// AI, when set, lets signed-in users ask an OpenAI-compatible model about the network;
+	// the model sees only the read-only aiops tools.
+	AI      *aiops.ChatConfig
 	ai      *aiops.Registry
 	limiter loginLimiter
+	asks    askLimiter
 }
 
-// storeSource adapts the store to the aiops read-only Source.
-type storeSource struct{ st *store.Store }
+// storeSource adapts the store to the aiops read-only Source; observations carry the live
+// CDN health of linked nodes, so the diagnosis sees a failed co-located edge.
+type storeSource struct{ g *Gateway }
 
 func (s storeSource) Inventory() (*bgp.Inventory, error) {
-	inv, _, err := s.st.LoadInventory()
+	inv, _, err := s.g.Store.LoadInventory()
 	if err != nil {
 		return nil, err
 	}
@@ -48,8 +54,49 @@ func (s storeSource) Inventory() (*bgp.Inventory, error) {
 	return inv, nil
 }
 
+func (s storeSource) RecentChangeSets(limit int) (any, error) {
+	return s.g.Store.ListChangeSets(limit)
+}
+
+func (s storeSource) RecentJobs(limit int) (any, error) {
+	return s.g.Store.ListJobs(limit)
+}
+
 func (s storeSource) Observations() (map[string]json.RawMessage, error) {
-	return s.st.LoadObservations()
+	links, err := s.g.Store.NodeLinks()
+	if err != nil {
+		return nil, err
+	}
+	var cdn map[int64]*cpbridge.CDNNode
+	if s.g.CDN != nil && len(links) > 0 {
+		ids := make([]int64, 0, len(links))
+		for _, id := range links {
+			ids = append(ids, id)
+		}
+		cdn = s.g.CDN.CDNNodes(context.Background(), ids)
+	}
+	return s.g.observationsWithCDN(links, cdn), nil
+}
+
+// observationsWithCDN overlays cdn_healthy on stored observations for linked routers; an
+// unreachable CDN node counts as unhealthy, a node with no link keeps what its agent reported.
+func (g *Gateway) observationsWithCDN(links map[string]int64, cdn map[int64]*cpbridge.CDNNode) map[string]json.RawMessage {
+	obs, _ := g.Store.LoadObservations()
+	if obs == nil {
+		obs = map[string]json.RawMessage{}
+	}
+	for node, id := range links {
+		m := map[string]any{}
+		if raw, ok := obs[node]; ok {
+			_ = json.Unmarshal(raw, &m)
+		}
+		n := cdn[id]
+		m["cdn_healthy"] = n != nil && n.Healthy
+		if raw, err := json.Marshal(m); err == nil {
+			obs[node] = raw
+		}
+	}
+	return obs
 }
 
 var errNoInventory = fmt.Errorf("inventory not available")
@@ -87,6 +134,11 @@ func (g *Gateway) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/logout", g.logout)
 	mux.HandleFunc("POST /api/v1/auth/password", g.passwordChange)
 	mux.HandleFunc("GET /api/v1/state", g.state)
+	mux.HandleFunc("GET /api/v1/change-sets", g.listChangeSets)
+	mux.HandleFunc("GET /api/v1/change-sets/{id}", g.getChangeSet)
+	mux.HandleFunc("GET /api/v1/bgp/audit", g.listAudit)
+	mux.HandleFunc("GET /api/v1/agents", g.listAgents)
+	mux.HandleFunc("PUT /api/v1/bgp/links/{node}", g.setNodeLink)
 	mux.HandleFunc("POST /api/v1/change-sets", g.createChangeSet)
 	mux.HandleFunc("POST /api/v1/change-sets/{id}/plan", g.planChangeSet)
 	mux.HandleFunc("POST /api/v1/change-sets/{id}/apply", g.applyChangeSet)
@@ -95,12 +147,14 @@ func (g *Gateway) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/agent/observations", g.agentObservation)
 	mux.HandleFunc("GET /api/v1/ai/tools", g.aiTools)
 	mux.HandleFunc("GET /api/v1/ai/diagnose", g.aiDiagnose)
+	mux.HandleFunc("GET /api/v1/ai/status", g.aiStatus)
+	mux.HandleFunc("POST /api/v1/ai/ask", g.aiAsk)
 	mux.HandleFunc("POST /api/v1/rpc/{service}/{method}", g.rpc)
 	mux.HandleFunc("GET /api/v1/meta", g.meta)
 	mux.HandleFunc("POST /api/v1/certs/inspect", g.certInspect)
 	mux.HandleFunc("/", g.serveConsole)
 	if g.ai == nil {
-		g.ai = aiops.NewRegistry(storeSource{g.Store})
+		g.ai = aiops.NewRegistry(storeSource{g})
 	}
 	return g.adminSecurity(g.secure(mux))
 }
@@ -293,7 +347,8 @@ func (g *Gateway) passwordChange(w http.ResponseWriter, r *http.Request) {
 
 type nodeDTO struct {
 	bgp.PublicNode
-	Roles []string `json:"roles"`
+	Roles   []string          `json:"roles"`
+	CDNNode *cpbridge.CDNNode `json:"cdn_node"`
 }
 
 func (g *Gateway) state(w http.ResponseWriter, r *http.Request) {
@@ -307,18 +362,22 @@ func (g *Gateway) state(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pub := bgp.Public(inv)
+	links, cdn := g.cdnLinks(r)
 	nodes := make([]nodeDTO, 0, len(pub.Nodes))
 	for _, n := range pub.Nodes {
-		roles := g.Roles[n.Name]
-		if roles == nil {
-			roles = []string{"router"}
+		// A router linked to a CDN node shares its host ("both"); otherwise it only routes.
+		// The static Roles map remains a fallback for deployments without the CDN bridge.
+		roles := []string{"router"}
+		var linked *cpbridge.CDNNode
+		if id, ok := links[n.Name]; ok {
+			roles = []string{"both"}
+			linked = cdn[id]
+		} else if static, ok := g.Roles[n.Name]; ok && g.CDN == nil {
+			roles = static
 		}
-		nodes = append(nodes, nodeDTO{PublicNode: n, Roles: roles})
+		nodes = append(nodes, nodeDTO{PublicNode: n, Roles: roles, CDNNode: linked})
 	}
-	obs, _ := g.Store.LoadObservations()
-	if obs == nil {
-		obs = map[string]json.RawMessage{}
-	}
+	obs := g.observationsWithCDN(links, cdn)
 	jobs, _ := g.Store.ListJobs(30)
 	if jobs == nil {
 		jobs = []store.Job{}

@@ -83,6 +83,8 @@ var schema = []string{
 		active TINYINT NOT NULL DEFAULT 1)`,
 	`CREATE TABLE IF NOT EXISTS bgp_sessions (
 		token_hash CHAR(64) PRIMARY KEY, user_id BIGINT NOT NULL, csrf VARCHAR(64) NOT NULL, created BIGINT NOT NULL, expires BIGINT NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS bgp_node_links (
+		node VARCHAR(64) PRIMARY KEY, cdn_node_id BIGINT NOT NULL, updated BIGINT NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS cp_admin_sessions (
 		token_hash CHAR(64) PRIMARY KEY, admin_id BIGINT NOT NULL, username VARCHAR(64) NOT NULL, csrf VARCHAR(64) NOT NULL,
 		created BIGINT NOT NULL, expires BIGINT NOT NULL)`,

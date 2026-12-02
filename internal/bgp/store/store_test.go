@@ -24,7 +24,7 @@ func testStore(t *testing.T) *Store {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	for _, table := range []string{"bgp_inventory", "bgp_users", "bgp_sessions", "bgp_change_sets", "bgp_jobs", "bgp_observations", "bgp_audit", "cp_admin_sessions"} {
+	for _, table := range []string{"bgp_inventory", "bgp_users", "bgp_sessions", "bgp_change_sets", "bgp_jobs", "bgp_observations", "bgp_audit", "cp_admin_sessions", "bgp_node_links"} {
 		if _, err := raw.Exec("DROP TABLE IF EXISTS " + table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
 		}
@@ -154,5 +154,38 @@ func TestStore_AdminSessions(t *testing.T) {
 	}
 	if _, err := st.Session(expired); err == nil {
 		t.Fatal("expired admin session resolves")
+	}
+}
+
+func TestStore_ConsoleListings(t *testing.T) {
+	st := testStore(t)
+	if err := st.SetNodeLink("node-a", 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetNodeLink("node-a", 9); err != nil {
+		t.Fatal(err)
+	}
+	links, err := st.NodeLinks()
+	if err != nil || links["node-a"] != 9 {
+		t.Fatalf("links = %v, %v", links, err)
+	}
+	if err := st.SetNodeLink("node-a", 0); err != nil {
+		t.Fatal(err)
+	}
+	if links, _ := st.NodeLinks(); len(links) != 0 {
+		t.Fatalf("unlink kept %v", links)
+	}
+	id, err := st.CreateChangeSet("drain_node", "node-a", []byte(`{}`), -3, "rev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Audit("ops", "change_created", id, map[string]string{"action": "drain_node"})
+	sets, err := st.ListChangeSets(10)
+	if err != nil || len(sets) != 1 || sets[0].ID != id || sets[0].Actor != -3 {
+		t.Fatalf("change-sets = %+v, %v", sets, err)
+	}
+	audit, err := st.ListAudit(10)
+	if err != nil || len(audit) == 0 || audit[0].Object != id {
+		t.Fatalf("audit = %+v, %v", audit, err)
 	}
 }

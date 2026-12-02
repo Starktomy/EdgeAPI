@@ -12,6 +12,12 @@
 //	                  are served under /api/v1/rpc; the local BGP accounts are not used.
 //	EDGE_CP_IGNORE_SECURITY_CONFIG=1  skip the admin security settings (allowed IPs and
 //	                  domains) after a lock-out; unset it once the settings are fixed.
+//	EDGE_CP_AI_BASE_URL  OpenAI-compatible API base, e.g. https://api.openai.com/v1 or
+//	                  http://127.0.0.1:11434/v1 (optional; enables the AI assistant)
+//	EDGE_CP_AI_MODEL  model name at that endpoint (required with the base URL)
+//	EDGE_CP_AI_API_KEY bearer key for the endpoint (optional for local servers). The model
+//	                  receives the question and read-only network state (redacted
+//	                  inventory, observations, change history), never account data.
 package main
 
 import (
@@ -22,6 +28,7 @@ import (
 	"time"
 
 	"github.com/TeaOSLab/EdgeAPI/internal/bgp"
+	"github.com/TeaOSLab/EdgeAPI/internal/bgp/aiops"
 	"github.com/TeaOSLab/EdgeAPI/internal/bgp/gateway"
 	"github.com/TeaOSLab/EdgeAPI/internal/bgp/store"
 	"github.com/TeaOSLab/EdgeAPI/internal/cpbridge"
@@ -34,7 +41,8 @@ func env(key, fallback string) string {
 	return fallback
 }
 
-// devRoles is a stand-in role assignment until real per-node role management exists.
+// devRoles is the role assignment used without the CDN bridge; with it, roles come from the
+// router-to-CDN-node links set in the console.
 var devRoles = map[string][]string{
 	"node-fremont":     {"both"},
 	"node-lasvegas":    {"both"},
@@ -77,7 +85,14 @@ func main() {
 	}
 	seedObservations(st)
 
-	g := &gateway.Gateway{Store: st, Roles: devRoles, ConsoleDir: os.Getenv("EDGE_CONSOLE_DIR"), CDN: cdn}
+	ai, err := aiops.ChatConfigFromEnv()
+	if err != nil {
+		log.Fatalf("ai config: %v", err)
+	}
+	if ai != nil {
+		log.Printf("AI assistant enabled: model %s at %s", ai.Model, ai.BaseURL)
+	}
+	g := &gateway.Gateway{Store: st, Roles: devRoles, ConsoleDir: os.Getenv("EDGE_CONSOLE_DIR"), CDN: cdn, AI: ai}
 	listen := env("EDGE_CP_LISTEN", "127.0.0.1:8090")
 	srv := &http.Server{Addr: listen, Handler: g.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	log.Printf("edge-cp listening on http://%s (console dir: %q)", listen, g.ConsoleDir)

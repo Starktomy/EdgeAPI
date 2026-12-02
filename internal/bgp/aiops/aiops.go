@@ -4,9 +4,8 @@
 // mutation and never a bypass of the RPKI/IRR/freshness/rollback gates.
 //
 // This file ships tier 1: the read-only tool registry and a deterministic health
-// diagnosis computed from current state (no model required). The Claude tool-use loop
-// plugs into RunWithModel (see the comment there); it needs an Anthropic API key and is
-// intentionally not wired until one is provided, and user-private data is never sent.
+// diagnosis computed from current state (no model required). chat.go lets an
+// OpenAI-compatible model answer questions over the same read-only tools.
 package aiops
 
 import (
@@ -26,6 +25,12 @@ const (
 type Source interface {
 	Inventory() (*bgp.Inventory, error)
 	Observations() (map[string]json.RawMessage, error)
+}
+
+// History is optionally implemented by a Source to expose recent change-sets and jobs.
+type History interface {
+	RecentChangeSets(limit int) (any, error)
+	RecentJobs(limit int) (any, error)
 }
 
 // Tool is a callable, schema-described capability. invoke is unexported so Tool marshals
@@ -121,6 +126,31 @@ func NewRegistry(src Source) *Registry {
 			return r.Diagnose()
 		},
 	})
+	if h, ok := src.(History); ok {
+		limitSchema := json.RawMessage(`{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":false}`)
+		limit := func(args json.RawMessage) int {
+			var in struct {
+				Limit int `json:"limit"`
+			}
+			_ = json.Unmarshal(args, &in)
+			if in.Limit <= 0 || in.Limit > 50 {
+				return 20
+			}
+			return in.Limit
+		}
+		r.add(&Tool{
+			Name: "recent_change_sets", ReadOnly: true,
+			Description: "List the newest change-sets (action, target, status, plan with diff and warnings), newest first.",
+			InputSchema: limitSchema,
+			invoke:      func(args json.RawMessage) (any, error) { return h.RecentChangeSets(limit(args)) },
+		})
+		r.add(&Tool{
+			Name: "recent_jobs", ReadOnly: true,
+			Description: "List the newest apply/rollback jobs with stage, status and result, newest first.",
+			InputSchema: limitSchema,
+			invoke:      func(args json.RawMessage) (any, error) { return h.RecentJobs(limit(args)) },
+		})
+	}
 	return r
 }
 
@@ -202,7 +232,6 @@ func (r *Registry) Diagnose() ([]Finding, error) {
 	return findings, nil
 }
 
-// RunWithModel is the seam for tier-2/3 AI: given an Anthropic client it would run a
-// tool-use loop exposing Schemas() (read-only) plus a gated change-set create/plan tool,
-// with every action audited and high-risk actions requiring human apply. It is not wired
-// until an API key is provided; user-private data must never be sent in prompts.
+// Tiers 2 and 3 (proposing change-sets, bounded self-repair) will add a tool that can only
+// create and plan a change-set through the human path, with every action audited and
+// high-risk actions requiring a human apply. Nothing here may mutate state directly.
