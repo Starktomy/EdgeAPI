@@ -96,6 +96,7 @@ func (g *Gateway) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/ai/tools", g.aiTools)
 	mux.HandleFunc("GET /api/v1/ai/diagnose", g.aiDiagnose)
 	mux.HandleFunc("POST /api/v1/rpc/{service}/{method}", g.rpc)
+	mux.HandleFunc("GET /api/v1/meta", g.meta)
 	mux.HandleFunc("/", g.serveConsole)
 	if g.ai == nil {
 		g.ai = aiops.NewRegistry(storeSource{g.Store})
