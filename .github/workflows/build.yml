@@ -11,23 +11,100 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same PR supersedes the running check; branch and tag runs always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GOTOOLCHAIN: local
+  GOWORK: off
+  GOFLAGS: '-mod=readonly'
+
 jobs:
-  build:
+  # The security gate runs beside the package builds instead of in front of one of them.
+  verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: ${{ github.workspace }}/EdgeAPI
-    env:
-      GOTOOLCHAIN: local
-      GOWORK: off
-      GOFLAGS: '-mod=readonly'
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+      with:
+        path: EdgeAPI
+        persist-credentials: false
+
+    - name: Require pinned sibling source revisions
+      env:
+        EDGE_COMMON_REF: ${{ vars.EDGE_COMMON_REF }}
+      run: |
+        for name in EDGE_COMMON_REF; do
+          if [[ ! "${!name}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::Set $name to the published matching sibling commit (40 hexadecimal characters)."
+            exit 1
+          fi
+        done
+
+    - name: Checkout EdgeCommon
+      uses: actions/checkout@v7
+      with:
+        repository: Starktomy/EdgeCommon
+        ref: ${{ vars.EDGE_COMMON_REF }}
+        path: EdgeCommon
+        persist-credentials: false
+
+    - name: Set up Go
+      uses: actions/setup-go@v7.1.0
+      with:
+        go-version: '1.27.4'
+        cache: false
+
+    # Per-job key: the build cache of the race/test gate differs from a cross build, and a
+    # shared key let whichever job finished first own it, leaving the others always cold.
+    - name: Restore Go caches
+      id: go-cache
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: go-verify-${{ runner.os }}-${{ hashFiles('EdgeAPI/go.sum', 'EdgeCommon/go.sum') }}
+        restore-keys: go-verify-${{ runner.os }}-
+
+    - name: Download dependencies
+      run: go mod download
+
+    - name: Install pinned vulnerability scanner
+      run: go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+
+    - name: Compile tests and run security gates
+      run: ./build/verify.sh security
+
+    - name: Save Go caches
+      if: github.event_name != 'pull_request' && steps.go-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: ${{ steps.go-cache.outputs.cache-primary-key }}
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}/EdgeAPI
     strategy:
       matrix:
         goarch: [amd64, arm64]
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         path: EdgeAPI
         persist-credentials: false
@@ -45,7 +122,7 @@ jobs:
         done
 
     - name: Checkout EdgeCommon
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         repository: Starktomy/EdgeCommon
         ref: ${{ vars.EDGE_COMMON_REF }}
@@ -53,7 +130,7 @@ jobs:
         persist-credentials: false
 
     - name: Checkout EdgeNode
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         repository: Starktomy/EdgeNode
         ref: ${{ vars.EDGE_NODE_REF }}
@@ -61,13 +138,22 @@ jobs:
         persist-credentials: false
 
     - name: Set up Go
-      uses: actions/setup-go@v7.0.0
+      uses: actions/setup-go@v7.1.0
       with:
         go-version: '1.27.4'
-        cache-dependency-path: |
-          EdgeAPI/go.sum
-          EdgeCommon/go.sum
+        cache: false
 
+    - name: Restore Go caches
+      id: go-cache
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: go-build-${{ matrix.goarch }}-${{ runner.os }}-${{ hashFiles('EdgeAPI/go.sum', 'EdgeCommon/go.sum', 'EdgeNode/go.sum') }}
+        restore-keys: go-build-${{ matrix.goarch }}-${{ runner.os }}-
+
+    # Every API package bundles Node for both architectures, so both jobs cross-compile.
     - name: Install CGO cross compiler
       run: |
         sudo apt-get update
@@ -79,14 +165,6 @@ jobs:
     - name: Verify module checksums
       run: go mod verify
 
-    - name: Install pinned vulnerability scanner
-      if: matrix.goarch == 'amd64'
-      run: go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
-
-    - name: Compile tests and run security gates
-      if: matrix.goarch == 'amd64'
-      run: ./build/verify.sh security
-
     - name: Build complete community package
       run: |
         python3 ../EdgeCommon/build/package-workspace.py \
@@ -94,28 +172,38 @@ jobs:
           --output "$RUNNER_TEMP/edge-artifacts" \
           --component api --arch ${{ matrix.goarch }} --node-arches amd64,arm64
 
+    - name: Save Go caches
+      if: github.event_name != 'pull_request' && steps.go-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: ${{ steps.go-cache.outputs.cache-primary-key }}
+
     - name: Upload artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: edge-api-linux-${{ matrix.goarch }}
         path: ${{ runner.temp }}/edge-artifacts/*
 
   release:
-    needs: build
+    needs: [verify, build]
     permissions:
       contents: write
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     if: startsWith(github.ref, 'refs/tags/v')
 
     steps:
     - name: Download all artifacts
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         path: artifacts
         merge-multiple: true
 
     - name: Create Release
-      uses: softprops/action-gh-release@v2
+      uses: softprops/action-gh-release@v3
       with:
         files: artifacts/*
         generate_release_notes: true
